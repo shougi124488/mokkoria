@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YOLO 枠の確認と修正</title>
+<meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="src/style.css">
+</head>
+<body>
+<div class="top" role="tablist">
+  <button role="tab" id="tabVideo" aria-controls="vVideo">1　動画を画像に<small id="stVideo"></small></button>
+  <button role="tab" id="tabLabel" aria-controls="vLabel">2　枠を直す<small id="stLabel"></small></button>
+  <span class="sp"></span>
+  <span class="meta" id="model"></span>
+  <button id="bStore"></button>
+</div>
+
+<div class="view" id="vVideo" role="tabpanel" hidden>
+  <nav class="list" aria-label="動画一覧">
+    <header id="vHead"></header>
+    <button class="up blue" id="bUp">動画を追加</button>
+    <ol id="vList"></ol>
+  </nav>
+  <div class="info"><h1 id="vName"></h1><span class="meta opt" id="vMeta"></span></div>
+  <main class="stage" id="vStage">
+    <canvas id="vcv"></canvas>
+    <div class="empty" id="vEmpty"><b>動画をここにドラッグしてください</b>
+      <span>左上の「動画を追加」からも選べます。mp4 / mov / mkv / webm</span></div>
+  </main>
+  <div class="seek">
+    <button id="bPlay">再生</button>
+    <input type="range" id="seek" min="0" max="0" value="0" aria-label="再生位置">
+    <span class="meta" id="vTime"></span>
+  </div>
+  <aside class="side">
+    <h2>切り出し</h2>
+    <div class="job" id="scanJob" hidden>
+      <span id="scanTxt"></span><progress id="scanBar"></progress><button id="bScanStop">中止</button>
+    </div>
+    <button class="blue" id="bScanAll"><span>全部の動画を解析</span></button>
+    <button id="bScanOne"><span>この動画だけ解析</span></button>
+    <h2>このフレームのスコア</h2>
+    <div class="meter" id="meter"><b></b></div>
+    <span class="meta" id="scoreTxt"></span>
+    <h2>設定</h2>
+    <div id="sliders" style="display:grid;gap:10px"></div>
+    <h2>バナーのテンプレ画像</h2>
+    <select id="banner" aria-label="バナーのテンプレ画像"></select>
+    <button id="bMake"><span>範囲の中をテンプレにする</span></button>
+    <button id="bBanner"><span>画像ファイルから追加</span></button>
+    <button id="bDefaults"><span>設定を初期値に戻す</span></button>
+    <h2>動画の上での操作</h2>
+    <dl>
+      <dt>左ドラッグ</dt><dd>バナーが出る範囲を指定</dd>
+      <dt>右クリック</dt><dd>範囲を初期値に戻す</dd>
+      <dt>ホイール</dt><dd>しきい値を ±1段</dd>
+      <dt>Space</dt><dd>再生 / 停止</dd>
+      <dt>← →</dt><dd>1フレームずつ</dd>
+      <dt>N</dt><dd>次の動画</dd>
+    </dl>
+  </aside>
+  <input type="file" id="fVideo" accept="video/*,.mkv,.mov,.mp4,.m4v,.webm,.ts" multiple hidden>
+  <input type="file" id="fBanner" accept=".png,.jpg,.jpeg,.bmp" hidden>
+</div>
+
+<div class="view" id="vLabel" role="tabpanel" hidden>
+<div class="info">
+  <h1 id="name">読み込み中…</h1>
+  <span class="meta" id="pos"></span>
+  <span class="meta opt" id="dim"></span>
+</div>
+
+<nav class="list" aria-label="画像一覧">
+  <header id="listHead"></header>
+  <ol id="list"></ol>
+</nav>
+
+<main class="stage" id="stage">
+  <canvas id="cv"></canvas>
+  <div class="empty" id="empty" hidden>
+    <b>画像がまだありません</b>
+    <span>ここに画像をドラッグするか、ボタンから選んでください。</span>
+    <button id="bImport2">画像を追加</button>
+    <span>動画から作る場合は「1　動画を画像に」へ。</span>
+  </div>
+</main>
+
+<aside class="side">
+  <h2>描く枠のクラス</h2>
+  <div class="cls" id="cls"></div>
+  <button id="bHead" aria-pressed="true"><span id="headTxt"></span><kbd>H</kbd></button>
+
+  <h2>この画像</h2>
+  <button class="save" id="bSave"><span>保存</span><kbd>S / Enter</kbd></button>
+  <div class="two">
+    <button id="bPrev"><span>前へ</span><kbd>←</kbd></button>
+    <button id="bNext"><span>次へ</span><kbd>→</kbd></button>
+  </div>
+  <button id="bInfer"><span>推論しなおす</span><kbd>I</kbd></button>
+  <label class="sl"><span>推論のしきい値（低いほど多く出る）</span><output id="confOut"></output>
+    <input type="range" id="conf" min="0.05" max="0.9" step="0.05"></label>
+  <button id="bHl"><span>黄色ハイライトを検出</span><kbd>G</kbd></button>
+  <div class="two">
+    <button id="bUndo"><span>戻す</span><kbd>U</kbd></button>
+    <button id="bClear"><span>全消し</span><kbd>X</kbd></button>
+  </div>
+
+  <h2>まとめて</h2>
+  <div class="job" id="job" hidden>
+    <span id="jobTxt"></span><progress id="jobBar"></progress>
+    <button id="bStop">中止</button>
+  </div>
+  <button id="bMissing"><span>ラベルの無い画像を推論</span><kbd>A</kbd></button>
+  <button id="bAll"><span>全画像を0から推論</span><kbd>R</kbd></button>
+  <button id="bImport"><span>画像を追加</span><kbd>F6</kbd></button>
+  <button id="bReload"><span>保存先を読み直す</span><kbd>F5</kbd></button>
+  <button id="bExport"><span>学習用データを書き出す（ZIP）</span></button>
+  <button id="bRemove"><span>この画像を削除</span><kbd>Del</kbd></button>
+  <button id="bWipe"><span>ブラウザの中のデータを全部消す</span></button>
+
+  <h2>モデル</h2>
+  <p class="paths" id="modelInfo"></p>
+  <button id="bModel"><span>別のモデル（.onnx）に替える</span></button>
+  <button id="bModel0" hidden><span>最初のモデルに戻す</span></button>
+  <h2>画像の上での操作</h2>
+  <dl>
+    <dt>左ドラッグ</dt><dd>枠を描く（Esc で取り消し）</dd>
+    <dt>右クリック</dt><dd>その枠を消す</dd>
+    <dt>ホイール</dt><dd>ズーム</dd>
+    <dt>中ドラッグ</dt><dd>移動（Space＋左ドラッグも可）</dd>
+  </dl>
+</aside>
+</div>
+
+<div class="msg" id="msg" role="status"></div>
+
+<dialog id="dlg"><form method="dialog">
+  <h2 id="dlgT"></h2><p id="dlgB"></p>
+  <div><button value="no" id="dlgNo">やめる</button><button value="yes" id="dlgOk"></button></div>
+</form></dialog>
+<dialog id="stDlg"><form method="dialog">
+  <h2>画像とラベルの保存先</h2>
+  <p id="stText"></p>
+  <div><button value="no">閉じる</button><button type="button" id="bToIdb">ブラウザの中にする</button><button type="button" class="blue" id="bToDir">フォルダを選ぶ</button></div>
+</form></dialog>
+<input type="file" id="fImg" accept=".jpg,.jpeg,.png,.bmp" multiple hidden>
+<input type="file" id="fModel" accept=".onnx" hidden>
+
+<script src="assets/mediabunny.js"></script>
+<script src="assets/list.js"></script>
+<script src="src/worker.js"></script>
+<script src="src/core.js"></script>
+<script src="src/video.js"></script>
+<script src="src/ui.js"></script>
+</body>
+</html>
