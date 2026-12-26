@@ -6,7 +6,7 @@
 <title>YOLO 枠の確認と修正</title>
 <meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/style.css?v=10">
+<link rel="stylesheet" href="src/style.css?v=11">
 </head>
 <body>
 <div class="top" role="tablist">
@@ -104,7 +104,7 @@
 
 <nav class="list" aria-label="画像一覧">
   <header id="listHead"></header>
-  <div class="seg" role="group" aria-label="表示する画像"><button id="bTodo"></button><button id="bDone"></button></div>
+  <div class="seg" role="group" aria-label="表示する画像"><button id="bTodo"></button><button id="bDone"></button><button id="bSkip"></button></div>
   <div class="del"><button id="bRemove" title="いま開いている画像を削除">1枚削除</button><button id="bWipe">全部削除</button></div>
   <button class="wide" id="bPickDel" hidden></button>
   <label class="ck all"><input type="checkbox" id="allImg"><span id="allImgT"></span></label>
@@ -132,7 +132,8 @@
   <button id="bHead" aria-pressed="true"><span id="headTxt"></span><kbd data-k="Label.head"></kbd></button>
 
   <h2>この画像</h2>
-  <button class="save" id="bSave"><span>保存して次へ</span><kbd data-k="Label.save"></kbd></button>
+  <label class="ck"><input type="checkbox" id="onlyFix">直した画像だけ保存（直さなければスキップ）</label>
+  <button class="save" id="bSave"><span id="saveT">保存して次へ</span><kbd data-k="Label.save"></kbd></button>
   <div class="two">
     <button id="bPrev"><span>前へ</span><kbd data-k="Label.prev"></kbd></button>
     <button id="bNext"><span>次へ</span><kbd data-k="Label.next"></kbd></button>
@@ -191,6 +192,7 @@
 </form></dialog>
 <dialog id="exDlg" class="wideDlg"><form method="dialog">
   <h2>画像とラベルを書き出す</h2>
+  <label class="ck"><input type="checkbox" id="exFix" checked>人が枠を直した画像だけ</label>
   <label class="ck"><input type="checkbox" id="exBox" checked>enemy・head・ally の枠がある画像だけ</label>
   <label class="ck"><input type="checkbox" id="exDone">確認済みの画像だけ</label>
   <p id="exTxt"></p>
@@ -218,12 +220,12 @@
 <input type="file" id="fModel" accept=".onnx" hidden>
 
 <script src="assets/mediabunny.js"></script>
-<script src="assets/list.js?v=10"></script>
-<script src="src/worker.js?v=10"></script>
-<script src="src/core.js?v=10"></script>
-<script src="src/video.js?v=10"></script>
-<script src="src/learn.js?v=10"></script>
-<script src="src/scan.js?v=10"></script>
-<script src="src/ui.js?v=10"></script>
+<script src="assets/list.js?v=11"></script>
+<script src="src/worker.js?v=11"></script>
+<script src="src/core.js?v=11"></script>
+<script src="src/video.js?v=11"></script>
+<script src="src/learn.js?v=11"></script>
+<script src="src/scan.js?v=11"></script>
+<script src="src/ui.js?v=11"></script>
 </body>
 </html>
