@@ -34,7 +34,7 @@ function ask(title, body, ok, safe) {
 /* ---- 画像の読み込みと保存 ---- */
 function reset(name) {
   return {name, ready: false, loaded: false, img: null, w: 0, h: 0,
-          boxes: [], undo: [], edited: false, source: "none"};
+          boxes: [], undo: [], edited: false, human: !!Core.touched[name], source: "none"};
 }
 async function open(i, note) {
   const tell = (...a) => { if (tab === "Label") say(...a); };      // 別のタブの案内に割り込まない
@@ -78,6 +78,7 @@ async function save(manual) {
   const was = c.boxes;
   try {
     const r = await Core.save(c.name, c.boxes, force);
+    if (r.written) await Core.touch([c.name], c.human);
     if (r.written) {
       setLabeled(c.name);
       if (c.boxes === was) c.edited = false;
@@ -109,8 +110,9 @@ async function loadState(keep) {
 
 /* ---- 編集（枠の配列は毎回作り直す） ---- */
 const can = () => cur && cur.loaded;
-function change(boxes) {
-  cur.undo.push(cur.boxes);
+/* auto=true は推論の結果を入れたとき。それ以外は「人が直した」とみなす */
+function change(boxes, auto) {
+  cur.undo.push([cur.boxes, cur.human]); cur.human = !auto;
   if (cur.undo.length > 80) cur.undo.shift();
   cur.boxes = boxes; cur.edited = true; refresh(); autosave();
 }
@@ -142,7 +144,7 @@ function hit(p) {
 }
 function undo() {
   if (!can() || !cur.undo.length) return;
-  cur.boxes = cur.undo.pop(); cur.edited = true; refresh(); autosave(); say("元に戻しました", 1.5);
+  [cur.boxes, cur.human] = cur.undo.pop(); cur.edited = true; refresh(); autosave(); say("元に戻しました", 1.5);
 }
 function clearAll() {
   if (!can() || !cur.boxes.length) return;
@@ -161,7 +163,7 @@ async function rerun() {
     const got = await Core.infer(c.name);
     if (c !== cur) return;
     if (c.boxes !== was) return say("推論中に枠が変わったため、結果は反映しませんでした");
-    change(got); say(`推論しなおしました（${got.length} 個）`);
+    change(got, true); say(`推論しなおしました（${got.length} 個）`);
   } catch (e) { fail(e); }
 }
 async function highlight() {
@@ -216,13 +218,22 @@ async function importNew(list) {
   } catch (e) { fail(e); }
 }
 /* 保存ボタン: ラベルを保存先に書き、「確認済み」へ移して次の画像へ */
+let onlyFix = true, trail = [];                     // trail: 直前に片づけた画像。「前へ」で1つずつ取り消して戻る
+try { onlyFix = localStorage.getItem("onlyFix") !== "0"; } catch (e) { /* 初期値 */ }
+const flow = () => onlyFix && view === "todo";
 async function saveDone() {
   if (navBusy || !can()) return;
   navBusy = true;
   try {
     const n = cur.name, k = cur.boxes.length;
+    if (flow() && !cur.human) {                      // 直していない画像は保存せず、スキップに入れる
+      clearTimeout(autoTimer); token++; cur = null; trail.push(n);
+      await Core.hide([n], "skip"); await loadState(); await open(idx);
+      return say("直していないのでスキップしました。" + (files.length ? `残り ${files.length} 枚（「前へ」で戻せます）` : "未確認の画像はもうありません"), 4);
+    }
     if (!await save(true)) return;
-    if (view === "done") { await open(idx + 1); return say(`${n} を保存しました（枠 ${k} 個）`); }
+    if (view === "todo") trail.push(n);
+    if (view !== "todo") { await open(idx + 1); return say(`${n} を保存しました（枠 ${k} 個）`); }
     clearTimeout(autoTimer); token++; cur = null;
     await Core.hide([n], "done"); await loadState(); await open(idx);
     if (cur || !files.length) say(`${n} を保存しました（枠 ${k} 個）。` + (files.length ? `残り ${files.length} 枚` : "未確認の画像はもうありません"), 4);
@@ -237,8 +248,24 @@ function backTo() {
   const i = files.findIndex(f => f[0] === s.name);
   return i >= 0 ? i : clamp(s.i || 0, 0, Math.max(0, files.length - 1));      // その画像がもう無ければ、同じあたりの順番へ
 }
+async function next(e) {
+  if (!flow()) return go(1);
+  if (!e || !e.repeat) await saveDone();             // 押しっぱなしで、見ていない画像まで片づけない
+}
+async function prev(e) {
+  if (!flow() || !trail.length) return go(-1);
+  if (navBusy || (e && e.repeat)) return;
+  navBusy = true;
+  try {
+    if (!await save(false)) return;
+    const n = trail.pop(); clearTimeout(autoTimer); token++; cur = null;
+    await Core.unhide([n]); await loadState(n); await open(Math.max(0, files.findIndex(f => f[0] === n))); say(`${n} を未確認に戻しました`);
+  } catch (x) { fail(x); } finally { navBusy = false; }
+}
+$("onlyFix").onchange = e => { onlyFix = e.target.checked; trail = []; try { localStorage.setItem("onlyFix", onlyFix ? "1" : "0"); } catch (x) { /* 覚えられなくても使える */ } e.target.blur(); refresh(); };
 async function setView(v) {
   if (v === view || !await save(false)) return;
+  trail = [];
   clearTimeout(autoTimer); token++; cur = null; view = v; picked.clear();
   try { await loadState(); await open(backTo()); } catch (e) { fail(e); }
 }
@@ -246,6 +273,7 @@ const targets = () => picked.size ? files.map(f => f[0]).filter(n => picked.has(
 /* 未確認 ⇔ 確認済み。チェックがあればその分、無ければいま開いている1枚 */
 async function moveImages() {
   const list = targets(); if (!list.length || !await save(false)) return;
+  trail = [];
   clearTimeout(autoTimer); token++; cur = null;
   try {
     if (view === "todo") await Core.hide(list, "done"); else await Core.unhide(list);
@@ -262,7 +290,7 @@ async function removeImages(list) {
   if (!dir && !await ask(many ? `${list.length} 枚を削除しますか？` : "この画像を削除しますか？",
     `${what} とラベルをブラウザの中から消します。元には戻せません。` + (many ? "必要なら先に書き出してください。" : ""), "削除する", many)) return;
   if (dir && !await save(false)) return;
-  const keep = cur && !list.includes(cur.name) ? cur.name : null;
+  const keep = cur && !list.includes(cur.name) ? cur.name : null; trail = [];
   clearTimeout(autoTimer); token++; cur = null;
   let err = null;
   try {
@@ -294,7 +322,7 @@ async function reload() {
   } catch (e) { fail(e); }
 }
 /* ---- 書き出し ---- */
-const exOpt = () => ({boxed: $("exBox").checked, done: $("exDone").checked});
+const exOpt = () => ({human: $("exFix").checked, boxed: $("exBox").checked, done: $("exDone").checked});
 async function exportDialog() {
   try { if (!await save(false)) return; $("exDlg").showModal(); await exportCount(); } catch (e) { fail(e); }
 }
@@ -305,7 +333,7 @@ async function exportCount() {
   $("exTxt").textContent = `${n} 枚が対象です。削除ボタンで外した画像は含みません。\n\nフォルダに入れる: 選んだフォルダの images と labels にコピーします。\n学習用 ZIP: train / val（${Math.round(VAL_RATIO * 100)}%）に分け、data.yaml を付けます。`;
   $("bExZip").disabled = !n; $("bExDir").disabled = !n || !window.showDirectoryPicker;
 }
-$("exBox").onchange = $("exDone").onchange = () => exportCount().catch(fail);
+$("exFix").onchange = $("exBox").onchange = $("exDone").onchange = () => exportCount().catch(fail);
 $("bExZip").onclick = async () => {
   $("exDlg").close();
   try {
@@ -336,7 +364,7 @@ async function poll() {
     const c = cur;
     try {
       const it = await Core.item(c.name);
-      if (c === cur && !c.edited) { c.boxes = it.boxes; c.undo = []; c.source = "saved"; }
+      if (c === cur && !c.edited) { c.boxes = it.boxes; c.undo = []; c.human = !!Core.touched[c.name]; c.source = "saved"; }
     } catch (e) { fail(e); }
   }
   const run = j.left > 0;
@@ -396,7 +424,7 @@ function buildList() {
       h.append(c, b); ol.append(h);
       const k = names.filter(x => picked.has(x)).length; c.checked = k === names.length; c.indeterminate = k > 0 && !c.checked;
     }
-    const li = el("li", ok ? "ok" : ""), b = el("button");
+    const li = el("li", (ok ? "ok" : "") + (Core.touched[n] ? " fix" : "")), b = el("button");
     b.append(el("i"), el("span", "", shot ? secs(shot.ms) : n)); b.title = n; b.onclick = () => { b.blur(); jump(i); };
     li.append(checkbox(picked, n, all, n + " を選ぶ"), b); li.hidden = folded.has(g); li._b = b; li._g = g;
     ol.append(li); rows.push(li);
@@ -405,7 +433,7 @@ function buildList() {
 }
 function setLabeled(name) {
   const i = files.findIndex(f => f[0] === name);
-  if (i >= 0) { files[i][1] = true; rows[i].className = "ok"; }
+  if (i >= 0) { files[i][1] = true; rows[i].classList.add("ok"); }
 }
 function markRow(stay) {
   if (curRow) curRow.removeAttribute("aria-current");
@@ -427,15 +455,17 @@ function refresh() {
   $("name").textContent = cur ? cur.name + (cur.edited ? "（未保存）" : "") : "YOLO 枠の確認と修正";
   $("pos").textContent = files.length ? `${idx + 1} / ${files.length}` : "";
   $("dim").textContent = cur && cur.ready ? `${cur.w}×${cur.h}　${Math.round(scale() * 100)}%` : "";
-  $("listHead").textContent = `ラベルあり ${files.filter(f => f[1]).length} / ${files.length} 枚`;
+  $("listHead").textContent = `${files.length} 枚（直した ${files.filter(f => Core.touched[f[0]]).length} 枚）`;
   const nx = picked.size, H = Core.hiddenCount;
   $("bTodo").textContent = `未確認 ${H.todo || 0}`; $("bDone").textContent = `確認済み ${H.done}`;
-  $("bTodo").setAttribute("aria-pressed", view === "todo"); $("bDone").setAttribute("aria-pressed", view === "done");
+  $("bSkip").textContent = `スキップ ${H.skip}`; $("bTodo").setAttribute("aria-pressed", view === "todo"); $("bDone").setAttribute("aria-pressed", view === "done"); $("bSkip").setAttribute("aria-pressed", view === "skip");
+  $("onlyFix").checked = onlyFix; $("saveT").textContent = view !== "todo" ? "保存して次へ" : flow() && cur && !cur.human ? "スキップして次へ" : "保存して次へ"; $("bSave").classList.toggle("skip", !!(flow() && cur && !cur.human));
+  if (cur && rows[idx] && rows[idx].classList) rows[idx].classList.toggle("fix", cur.human);
   allBox("allImg", picked, files.map(f => f[0]), "枚");
   $("bPickDel").textContent = `選んだ ${nx} 枚を削除`; $("bPickDel").hidden = !nx;
   $("bMove").textContent = (nx ? `選んだ ${nx} 枚を` : "この画像を") + (view === "todo" ? "確認済みにする" : "未確認に戻す"); $("bMove").disabled = !files.length;
   $("bBack").hidden = !H.out; $("bBack").textContent = `削除した ${H.out} 枚を戻す`;
-  $("emptyT").textContent = view === "done" ? "確認済みの画像はまだありません" : H.done ? `未確認の画像はありません（確認済み ${H.done} 枚）` : "画像がまだありません";
+  $("emptyT").textContent = view === "done" ? "確認済みの画像はまだありません" : view === "skip" ? "スキップした画像はありません" : H.done || H.skip ? `未確認の画像はありません（確認済み ${H.done} 枚・スキップ ${H.skip} 枚）` : "画像がまだありません";
   $("headTxt").textContent = "頭を自動追加: " + (headAuto ? "ON" : "OFF");
   $("bHead").setAttribute("aria-pressed", headAuto);
   document.documentElement.style.setProperty("--cls", CLASSES[cls].color);
@@ -450,7 +480,7 @@ function refresh() {
   $("bClear").disabled = !ed || !cur.boxes.length;
   $("bPrev").disabled = $("bNext").disabled = !files.length;
   $("bMissing").disabled = $("bAll").disabled = !files.length || !Model.name;
-  $("bRemove").disabled = !files.length; $("bExport").disabled = !(H.todo || H.done);
+  $("bRemove").disabled = !files.length; $("bExport").disabled = !(H.todo || H.done || H.skip);
   $("bWipe").disabled = !files.length;
   paint();
 }
@@ -822,12 +852,12 @@ function storeDialog() {
 async function switchStore(s) {
   Core.cancel = true; Scan.cancel(); view = "todo"; picked.clear();
   if (!await save(false)) return;
-  clearTimeout(autoTimer); cur = null; token++; idx = 0; spot = {};
+  clearTimeout(autoTimer); cur = null; token++; idx = 0; spot = {}; trail = [];
   await Core.setStore(s); await loadState(); showStore(); await open(0);
 }
 async function useDir(dir) {
   if (["images", "labels"].includes(dir.name.toLowerCase())) throw new Error(`「${dir.name}」ではなく、その1つ上のフォルダを選んでください`);
-  const s = await DirStore.open(dir), from = Core.store, all = from.folder ? [] : await Core.listAll(), n = all.length, marks = {};
+  const s = await DirStore.open(dir), from = Core.store, fixed = {...Core.touched}, all = from.folder ? [] : await Core.listAll(), n = all.length, marks = {}, moved = [];
   if (n && await ask("画像を移しますか？", `ブラウザの中にある ${n} 枚の画像とラベルを、フォルダ「${dir.name}」にもコピーします。`, "コピーする")) {
     if (!await save(false)) return;
     const to = {store: s};
@@ -836,9 +866,11 @@ async function useDir(dir) {
       const r = await Core.addImage.call(to, name, await from.image(name)), t = await from.label(stemOf(name));
       if (t !== null && await s.label(stemOf(r.name)) === null) await s.putLabel(stemOf(r.name), t);
       if (Core.hidden[name]) marks[r.name] = Core.hidden[name];
+      moved.push([name, r.name]);
     }
   }
   await switchStore(s);
+  if (moved.length) await Core.touch(moved.filter(m => fixed[m[0]]).map(m => m[1]), true);
   if (Object.keys(marks).length) { for (const n in marks) await Core.hide([n], marks[n]); await loadState(); await open(0); }
   await DB.put("kv", "dir", dir).catch(() => {});       // 覚えられない環境では、次回また選んでもらう
   say(`フォルダ「${dir.name}」を開きました（${files.length} 枚）`, 4);
@@ -1071,10 +1103,10 @@ async function scan(list) {
 const toggleHead = () => { headAuto = !headAuto; refresh(); };
 const pause = () => { Scan.pause(!Core.paused); poll(); };
 const pickImg = () => $("fImg").click();
-const actions = {bSave: saveDone, bBack: bringBack, bPrev: () => go(-1), bNext: () => go(1), bInfer: rerun,
+const actions = {bSave: saveDone, bBack: bringBack, bPrev: () => prev(), bNext: () => next(), bInfer: rerun,
   bHl: highlight, bUndo: undo, bClear: clearAll, bHead: toggleHead, bMissing: () => batch("missing"),
   bAll: () => batch("all"), bImport: pickImg, bImport2: pickImg, bRemove: removeImage, bPickDel: removePicked, bWipe: wipe,
-  bTodo: () => setView("todo"), bDone: () => setView("done"), bMove: moveImages,
+  bTodo: () => setView("todo"), bDone: () => setView("done"), bSkip: () => setView("skip"), bMove: moveImages,
   bStore: storeDialog, bModel: () => $("fModel").click(), bModel0: builtinModel, bReload: reload,
   bExport: exportDialog, bUpdate: updateModel, bFtStop: () => { Model.stop = true; Model.worker.postMessage({op: "ftStop"}); }, bUnpatch: unpatch, bOnnx: onnxOut, bInZip: () => $("fZip").click(), bKeys: keyDialog,
   bUp: () => $("fVideo").click(), bVidDel: () => removeVideos([Videos.files[vi]]), bVidPick: () => removeVideos(Videos.files.filter(f => pickedV.has(f))),
@@ -1090,7 +1122,7 @@ for (const id in actions) $(id).onclick = actions[id];
 /* 操作の一覧: [名前, 説明, 動作, 初期のキー, 変えられない予備のキー, 押しっぱなしで繰り返すか] */
 const CMDS = {
   Label: [
-    ["save", "保存して次へ", saveDone, "s", "enter"], ["prev", "前の画像", () => go(-1), "a", "arrowleft", true], ["next", "次の画像", () => go(1), "d", "arrowright", true],
+    ["save", "保存して次へ", saveDone, "s", "enter"], ["prev", "前の画像", prev, "a", "arrowleft", true], ["next", "次の画像", next, "d", "arrowright", true],
     ["undo", "ひとつ戻す", undo, "u", "", true], ["clear", "枠を全部消す", clearAll, "x"], ["del", "この画像を削除", removeImage, "delete"],
     ["infer", "推論しなおす", rerun, "i"], ["hl", "黄色ハイライトを検出", highlight, "g"], ["head", "頭の自動追加 ON / OFF", toggleHead, "h"],
     ...CLASSES.map((c, i) => ["c" + i, c.name + " を選ぶ", () => setCls(i), String(i + 1)]),
@@ -1152,7 +1184,7 @@ addEventListener("keydown", e => {
   if (!c) return;
   e.preventDefault();
   if (drag || (e.repeat && !c[5])) return;
-  c[2]();
+  c[2](e);
 });
 addEventListener("keyup", e => { if (e.code === "Space") space = false; });
 addEventListener("blur", () => { space = false; });

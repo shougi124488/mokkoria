@@ -207,8 +207,14 @@ const Core = {
   store: null, queue: [], current: null, skip: false, finished: 0, errors: 0, done: [], pumping: false,
   frames: new Map(), scanJob: {running: false}, cancel: false, paused: false,
 
-  /* 一覧に出さない画像。"done"=保存して済んだもの / "out"=削除ボタンで外したもの。ファイルは残っている */
-  hidden: {}, hiddenCount: {done: 0, out: 0},
+  /* 画像の分類。"done"=確認済み / "skip"=見たが直さなかった / "out"=削除ボタンで外した / 無し=未確認。ファイルは残っている
+     touched: 人が枠を直した画像 */
+  hidden: {}, touched: {}, hiddenCount: {todo: 0, done: 0, skip: 0, out: 0},
+  async touch(names, on) {
+    const n = names.filter(x => !!this.touched[x] !== on); if (!n.length) return;
+    for (const x of n) if (on) this.touched[x] = 1; else delete this.touched[x];
+    await DB.put("kv", this.hiddenKey() + ":touched", this.touched);
+  },
   hiddenKey() { return "hidden:" + (this.store.folder ? "dir:" + this.store.name : "browser"); },
   async hide(names, kind) {
     for (const n of names) this.hidden[n] = kind;
@@ -228,18 +234,18 @@ const Core = {
   },
   /* view: "todo"=まだ確認していない / "done"=確認済み */
   async list(view) {
-    const c = {todo: 0, done: 0, out: 0}, out = [];
+    const c = {todo: 0, done: 0, skip: 0, out: 0}, out = [];
     for (const f of await this.listAll()) { const k = this.hidden[f[0]] || "todo"; c[k]++; if (k === view) out.push(f); }
     this.hiddenCount = c;
     return out;
   },
   /* 書き出す画像。削除ボタンで外したものは含めない。
-     boxed: enemy / head / ally の枠があるものだけ、done: 確認済みだけ */
-  async exportable({boxed, done} = {}) {
+     boxed: enemy / head / ally の枠があるものだけ、done: 確認済みだけ、human: 人が枠を直したものだけ */
+  async exportable({boxed, done, human} = {}) {
     const out = [];
     for (const [n, lab] of await this.listAll()) {
       const k = this.hidden[n];
-      if (!lab || k === "out" || (done && k !== "done")) continue;
+      if (!lab || k === "out" || (done && k !== "done") || (human && !this.touched[n])) continue;
       if (boxed && !/^\s*[012]\s/m.test(await this.store.label(stemOf(n)) || "")) continue;
       out.push(n);
     }
@@ -306,10 +312,10 @@ const Core = {
   async remove(name) {
     this.queue = this.queue.filter(q => q[0] !== name);
     this.frames.delete(name);
-    await this.store.remove(name); await this.unhide([name]);
+    await this.store.remove(name); await this.unhide([name]); await this.touch([name], false);
   },
   cancelQueue() { this.queue = []; if (this.current) this.skip = true; this.frames.clear(); },
-  async setStore(s) { this.cancelQueue(); this.store = s; this.hidden = await DB.get("kv", this.hiddenKey()) || {}; },
+  async setStore(s) { this.cancelQueue(); this.store = s; this.hidden = await DB.get("kv", this.hiddenKey()) || {}; this.touched = await DB.get("kv", this.hiddenKey() + ":touched") || {}; },
 
   enqueue(names, overwrite) {
     if (!this.pumping) { this.finished = 0; this.errors = 0; }
@@ -327,7 +333,7 @@ const Core = {
         const boxes = await this.infer(name), f = await this.frame(name), stem = stemOf(name);
         if (!this.skip && store === this.store && (overwrite || await store.label(stem) === null)) {
           await store.putLabel(stem, labelText(boxes, f.w, f.h));
-          this.done.push(name);
+          await this.touch([name], false); this.done.push(name);
         }
       } catch (e) { console.warn("推論エラー", name, e); this.errors++; }   // 失敗した画像のラベルには触らない
       this.finished++; this.current = null;
@@ -379,7 +385,7 @@ const Core = {
       await this.store.putLabel(stemOf(r.name), text); got.push(r.name); progress(i + 1, imgs.length);
     }
     if (!got.length && !same) throw new Error("画像とラベルの組が見つかりません。「画像とラベルを書き出す…」の ZIP か、同じ形（images と labels）の ZIP を選んでください");
-    await this.hide(got, "done");
+    await this.hide(got, "done"); await this.touch(got, true);
     return {added: got.length, same};
   },
 
