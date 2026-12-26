@@ -935,7 +935,7 @@ function learnText() {
   const p = Learn.count(1), n = Learn.count(0), u = Learn.count(null), m = Learn.model, busy = Learn.job.running || Core.scanJob.running;
   $("lnTxt").textContent = p + n + u === 0 ? "動画を入れて「候補を集める」を押すと、バナーが出ていそうな場面を自動で選びます。"
     : `あり ${p}・なし ${n}・まだ選んでいない ${u}` + (m ? `\n学習済み（${m.n}枚）: 「あり」${m.tp}枚中${m.hit}枚を検知、「なし」${m.tn}枚中${m.rej}枚を正しく除外` + (m.stamp !== Learn.stamp() ? "\n選びなおした分はまだ学習していません" : "") : "");
-  $("bCollect").disabled = !vids.files.length || busy; $("bTeach").disabled = !(p + n + u);
+  $("bCollect").disabled = !vids.files.length || busy; $("bTeach").disabled = !(p + n + u); $("bSeeYes").disabled = !p; $("seeYesT").textContent = p ? `「あり」の画像を見る（${p}枚）` : "「あり」の画像を見る";
   $("bYes").disabled = $("bNo").disabled = !fr.img; $("bLnOut").disabled = !(p + n) || busy; $("bLnIn").disabled = busy;
 }
 async function collect() {
@@ -970,26 +970,58 @@ $("fLearn").onchange = async e => {
     say(`学習データを読み込みました（新しい画像 ${r.added} 枚）。` + (Learn.model ? "範囲としきい値も合わせました" : "「あり」「なし」を選んで学習してください"), 8);
   } catch (x) { fail(x); }
 };
-let tToken = 0;
-function teachDialog() { playing = false; if (!$("tDlg").open) $("tDlg").showModal(); teachGrid().catch(fail); }
+let tToken = 0, tShow = "all", tList = [], tAt = -1;
+const KIND = {all: ["全部", () => true], none: ["まだ", s => s.y === null], yes: ["あり", s => s.y === 1], no: ["なし", s => s.y === 0]};
+/* show: "all" は選別用（押すと あり/なし が切り替わる）。"yes" と "no" は見る用（押すと大きく表示） */
+function teachDialog(show = "all") { playing = false; tShow = show; if (!$("tDlg").open) $("tDlg").showModal(); teachGrid().catch(fail); }
 function teachHead() {
-  const p = Learn.count(1), n = Learn.count(0), u = Learn.count(null);
-  $("tTxt").textContent = `キルバナーが写っている絵を押して「あり」にしてください（もう一度押すと「なし」）。全部選んだら、残りをまとめて「なし」にして学習します。\nあり ${p}　なし ${n}　まだ ${u}`;
-  $("bRestNo").textContent = `まだの ${u} 枚を全部「なし」にする`; $("bRestNo").disabled = !u; $("bLearn").disabled = p < 5 || n < 5;
-  $("bLearn").textContent = p < 5 ? `学習する（「あり」があと${5 - p}枚必要）` : n < 5 ? `学習する（「なし」があと${5 - n}枚必要）` : "学習する";
+  const p = Learn.count(1), n = Learn.count(0), u = Learn.count(null), look = tShow === "yes" || tShow === "no";
+  $("tH").textContent = look ? `「${KIND[tShow][0]}」の画像` : "バナーがある場面を選ぶ";
+  $("tTxt").textContent = look ? "押すと大きく表示します。間違って入っているものは、大きくした画面で直せます。"
+    : "キルバナーが写っている絵を押して「あり」にしてください（もう一度押すと「なし」）。全部選んだら、残りをまとめて「なし」にして学習します。";
+  const S = $("tSeg"); S.textContent = "";
+  for (const k in KIND) { const b = el("button", "", `${KIND[k][0]} ${Learn.list.filter(KIND[k][1]).length}`); b.type = "button"; b.setAttribute("aria-pressed", k === tShow); b.onclick = () => teachDialog(k); S.append(b); }
+  $("bRestNo").textContent = `まだの ${u} 枚を全部「なし」にする`; $("bRestNo").hidden = look; $("bRestNo").disabled = !u; $("bTClear").hidden = look; $("bLearn").disabled = p < 5 || n < 5;
+  $("bLearn").textContent = p < 5 ? `学習する（「あり」があと${5 - p}枚必要）` : n < 5 ? `学習する（「なし」があと${5 - n}枚必要）` : Learn.model && Learn.model.stamp !== Learn.stamp() ? "変えた内容で学習する" : "学習する";
 }
 async function teachGrid() {
-  const my = ++tToken, G = $("tGrid"); teachHead(); G.textContent = "";
-  const rank = s => s.y === null ? 0 : s.y === 1 ? 1 : 2, list = [...Learn.list].sort((a, b) => rank(a) - rank(b) || (b.s || 0) - (a.s || 0));
-  const paintOne = (d, s) => { d.className = "th " + (s.y === 1 ? "yes" : s.y === 0 ? "no" : ""); d.lastChild.textContent = s.y === 1 ? "あり" : s.y === 0 ? "なし" : "？"; };
-  const cells = list.map(s => {
+  const my = ++tToken, G = $("tGrid"), look = tShow === "yes" || tShow === "no"; $("tView").hidden = true; G.hidden = false; tAt = -1; teachHead(); G.textContent = "";
+  const rank = s => s.y === null ? 0 : s.y === 1 ? 1 : 2, order = look ? (a, b) => byName(a.v, b.v) || a.t - b.t : (a, b) => rank(a) - rank(b) || (b.s || 0) - (a.s || 0);
+  tList = Learn.list.filter(KIND[tShow][1]).sort(order);
+  if (!tList.length) { G.append(el("p", "", "まだ画像がありません")); return; }
+  const paintOne = (d, s) => { d.className = "th " + (look ? "" : s.y === 1 ? "yes" : s.y === 0 ? "no" : ""); d.lastChild.textContent = look ? secs(s.t * 1000) : s.y === 1 ? "あり" : s.y === 0 ? "なし" : "？"; };
+  const cells = tList.map((s, i) => {
     const d = el("button"); d.type = "button"; d.title = `${s.v}　${secs(s.t * 1000)}`; d.append(el("span")); paintOne(d, s); d._s = s; d._p = () => paintOne(d, s);
-    d.onclick = async () => { await Learn.mark([s.id], s.y === 1 ? 0 : 1); paintOne(d, s); teachHead(); };
+    d.onclick = look ? () => teachView(i).catch(fail) : async () => { await Learn.mark([s.id], s.y === 1 ? 0 : 1); paintOne(d, s); teachHead(); };
     G.append(d); return [d, s];
   });
   for (const [d, s] of cells) { const c = await Learn.thumb(s, vids.cfg.region); if (my !== tToken) return; d.prepend(c); }
 }
-$("bRestNo").onclick = async () => { await Learn.mark(Learn.list.filter(s => s.y === null).map(s => s.id), 0); for (const d of $("tGrid").children) d._p(); teachHead(); };
+/* 1枚を大きく表示。元の場面の全体に、バナーの範囲を枠で重ねる */
+async function teachView(i) {
+  if (!tList.length) return teachGrid();
+  tAt = (i + tList.length) % tList.length; const s = tList[tAt], my = ++tToken, blob = await DB.get("kv", "s:" + s.id);
+  if (!blob) throw new Error("画像が見つかりません");
+  const b = await createImageBitmap(blob); if (my !== tToken) return b.close();
+  const c = $("vwCv"), g = c.getContext("2d"), [x, y, w, h] = Detector.rect(vids.cfg.region, b.width, b.height); c.width = b.width; c.height = b.height; g.drawImage(b, 0, 0); b.close();
+  g.lineWidth = 2; g.strokeStyle = "#5aff8c"; g.strokeRect(x, y, w, h);
+  $("tGrid").hidden = true; $("tView").hidden = false;
+  $("vwTxt").textContent = `${tAt + 1} / ${tList.length}　${s.v}　${secs(s.t * 1000)}`; $("bVFlip").textContent = s.y === 1 ? "「なし」に変える" : "「あり」に変える";
+}
+async function viewDone(fn, text) {
+  const s = tList[tAt], at = tAt; if (!s) return;
+  try { await fn(s); tList.splice(at, 1); teachHead(); $("tTxt").textContent = text; if (tList.length) await teachView(Math.min(at, tList.length - 1)); else await teachGrid(); } catch (e) { $("tDlg").close(); fail(e); }
+}
+$("bVBack").onclick = () => teachGrid().catch(fail);
+$("bVPrev").onclick = () => teachView(tAt - 1).catch(fail); $("bVNext").onclick = () => teachView(tAt + 1).catch(fail);
+$("bVFlip").onclick = () => { const y = tList[tAt].y === 1 ? 0 : 1; viewDone(s => Learn.mark([s.id], y), `「${y ? "あり" : "なし"}」に変えました。「変えた内容で学習する」を押すと、見分け方に反映されます。`); };
+$("bVDel").onclick = () => viewDone(s => Learn.removeWhere(x => x.id === s.id), "学習データから消しました。「変えた内容で学習する」を押すと、見分け方に反映されます。");
+document.addEventListener("keydown", e => {
+  if (!$("tDlg").open || $("tView").hidden) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); teachView(tAt + (e.key === "ArrowLeft" ? -1 : 1)).catch(fail); }
+});
+$("tDlg").addEventListener("cancel", e => { if (!$("tView").hidden) { e.preventDefault(); teachGrid().catch(fail); } });      // 大きく表示中の Esc は一覧に戻る
+$("bRestNo").onclick = async () => { await Learn.mark(Learn.list.filter(s => s.y === null).map(s => s.id), 0); for (const d of $("tGrid").children) if (d._p) d._p(); teachHead(); };
 $("bTClear").onclick = async () => {
   $("tDlg").close(); if (!await ask("学習データを全部消しますか？", `集めた ${Learn.list.length} 枚と、学習した見分け方を消します。元には戻せません。`, "全部消す", true)) return;
   try { await Learn.clear(); applyVideo(Videos.setCfg({})); vshow(fr.n); say("学習データを消しました"); } catch (e) { fail(e); }
@@ -1050,7 +1082,7 @@ const actions = {bSave: saveDone, bBack: bringBack, bPrev: () => go(-1), bNext: 
   bBack5: () => skip(-5), bFwd5: () => skip(5), bTzIn: () => zoomTime(2), bTzOut: () => zoomTime(0.5),
   bDefaults: defaults, bScanAll: () => scan(Videos.files.slice()), bScanOne: () => scan(pickedV.size ? Videos.files.filter(f => pickedV.has(f)) : [Videos.files[vi]]),
   bScanStop: () => { Core.cancel = true; Scan.cancel(); }, bPause: pause, bLnPause: pause, bLnStop: () => { Learn.cancel = true; Scan.cancel(); },
-  bLnOut: learnOut, bLnIn: () => $("fLearn").click(), bCollect: collect, bTeach: teachDialog, bYes: () => teachOne(1), bNo: () => teachOne(0),
+  bLnOut: learnOut, bLnIn: () => $("fLearn").click(), bCollect: collect, bTeach: () => teachDialog(), bSeeYes: () => teachDialog("yes"), bYes: () => teachOne(1), bNo: () => teachOne(0),
   tabVideo: () => showTab("Video"), tabLabel: () => showTab("Label"),
   bStop: () => { Core.queue = []; poll(); }};
 for (const id in actions) $(id).onclick = actions[id];
