@@ -1,14 +1,27 @@
 "use strict";
 /* 動画の高速な見回り。
-   1) バナーの範囲だけを 0.08 秒おきに調べる。動画は約20秒ごとに区切り、複数のワーカーで同時に読む
+   1) バナーの範囲だけを 0.1 秒おきに調べる。動画は約20秒ごとに区切り、GPU で読む係と CPU で読む係が同時に進める
    2) 見つけた時刻のまわりだけ1コマずつ見て、出はじめを正確に決め、その少し前の1コマを取り出す（video.js の shootHit）
    ワーカーで動かすので、別のタブやゲームを前に出していても遅くならない。 */
 function scanMain() {
   const movies = new Map(); let paused = false, cancel = 0;
+  /* コマのうち必要な範囲だけをメモリに写す。画面全体を GPU から読み戻すより何倍も速い。
+     描き方（色の変換と縮小）は元のコマと同じになるので、判定の値は変わらない */
+  async function crop(s, region) {
+    const f = s.toVideoFrame();
+    try {
+      const v = f.visibleRect; if (!f.format || s.rotation || v.width !== s.displayWidth || v.height !== s.displayHeight) return null;
+      const [x, y, w, h] = Detector.rect(region, v.width, v.height), x0 = x & ~1, y0 = y & ~1, W = (x + w - x0 + 1) & ~1, H = (y + h - y0 + 1) & ~1;
+      if (x0 + W > v.width || y0 + H > v.height) return null;
+      const rect = {x: v.x + x0, y: v.y + y0, width: W, height: H}, buf = new Uint8Array(f.allocationSize({rect})), layout = await f.copyTo(buf, {rect});
+      const c = new VideoFrame(buf, {format: f.format, codedWidth: W, codedHeight: H, timestamp: 0, layout, colorSpace: f.colorSpace.toJSON()});
+      return {displayWidth: v.width, displayHeight: v.height, draw: (g, sx, sy, sw, sh, dx, dy, dw, dh) => g.drawImage(c, sx - x0, sy - y0, sw, sh, dx, dy, dw, dh), close: () => c.close()};
+    } catch (e) { return null; } finally { f.close(); }
+  }
   async function movie(id, file) {
     if (!movies.has(id)) {
       for (const [k, m] of movies) { movies.delete(k); await m.close(); }
-      movies.set(id, await Movie.open(file));
+      movies.set(id, await Movie.open(file, self.soft));
     }
     return movies.get(id);
   }
@@ -25,8 +38,10 @@ function scanMain() {
       for await (const s of m.sink.samples(m.first + q.a, m.first + q.b)) {
         const t = s.timestamp - m.first;
         if (t >= q.a - 1e-6 && t >= next - 1e-6) {
-          if (det) out.push([t, det.score(s, q.cut)]);
-          else { size = size || featSize(q.region, s.displayWidth, s.displayHeight); out.push([t, Learn.readSample(s, q.region, size)]); }
+          const c = await crop(s, det ? q.det.kind === "learn" ? q.det.model.region : q.det.cfg.region : q.region), z = c || s;
+          if (det) out.push([t, det.score(z, q.cut)]);
+          else { size = size || featSize(q.region, s.displayWidth, s.displayHeight); out.push([t, Learn.readSample(z, q.region, size)]); }
+          if (c) c.close();
           next = q.step ? Math.max(next + q.step, t + q.step / 2) : 0;
         }
         s.close();
@@ -40,7 +55,7 @@ function scanMain() {
 }
 
 const Scan = {
-  workers: null, id: 0, wait: new Map(), url: "",
+  workers: null, id: 0, wait: new Map(), url: null,
   /* 部品を1つの文字列にまとめてワーカーを作る（ダブルクリックで開いたときも動くように） */
   async start() {
     if (this.workers) return;
@@ -49,9 +64,12 @@ const Scan = {
     const parts = [lib, `const clamp=${clamp},newCanvas=${newCanvas},dot=${dot},CELL=${CELL},BINS=${BINS},CELL_F=${CELL_F};`,
       toGray, shrink, Matcher, EdgeMatcher, Detector, Movie, featSize, features,
       `const Learn={model:null,c:null,${Learn.canvas},${Learn.read},${Learn.readSample},${Learn.score}};`, `(${scanMain})();`];
-    this.url = URL.createObjectURL(new Blob([parts.join("\n;\n")], {type: "text/javascript"}));
-    this.workers = Array.from({length: clamp(Math.floor((navigator.hardwareConcurrency || 4) / 3), 1, 4)}, () => {
-      const w = new Worker(this.url); w.busy = false;
+    const make = soft => URL.createObjectURL(new Blob([`self.soft=${soft};\n`, parts.join("\n;\n")], {type: "text/javascript"}));
+    this.url = {hard: make(false), soft: make(true)};
+    // GPU で読む係は2つで頭打ち。CPU に余裕があれば、CPU で読む係を足す
+    const cores = navigator.hardwareConcurrency || 4, crew = [...Array(cores >= 4 ? 2 : 1).fill(false), ...Array(clamp(Math.floor((cores - 4) / 5), 0, 4)).fill(true)];
+    this.workers = crew.map(soft => {
+      const w = new Worker(soft ? this.url.soft : this.url.hard);
       w.onmessage = e => { const d = e.data, p = this.wait.get(d.id); if (!p) return; if (d.at !== undefined) return p.at(d.at); this.wait.delete(d.id); d.err === undefined ? p.ok(d) : p.ng(new Error(d.err)); };
       w.onerror = e => { for (const p of this.wait.values()) p.ng(new Error(e.message || "解析の部品を起動できません")); this.wait.clear(); };
       return w;

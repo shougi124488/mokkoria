@@ -142,7 +142,8 @@ class Detector {
 }
 
 class Movie {
-  static async open(file) {
+  /* soft=true: GPU ではなく CPU で読む（対応していない形式なら、いつもの読み方にする） */
+  static async open(file, soft) {
     const M = Mediabunny, m = new Movie(); m.file = file;
     const mp4 = "。OBS や HandBrake などで mp4（H.264）に変換すると使えます";
     let tr;
@@ -153,7 +154,9 @@ class Movie {
     if (!tr) throw new Error(`${file.name} に映像がありません`);
     if (!self.VideoDecoder) throw new Error("このブラウザは動画の解析に対応していません。新しい Chrome か Edge を使ってください");
     if (!await tr.canDecode()) throw new Error(`${file.name} の映像形式（${await tr.getCodec() || "不明"}）はこのブラウザで再生できません` + mp4);
-    m.tr = tr; m.sink = new M.VideoSampleSink(tr); m.key = file.name + "|" + file.size + "|" + file.lastModified;
+    m.tr = tr; let opt = {};
+    if (soft) try { const c = await tr.getDecoderConfig(); if ((await VideoDecoder.isConfigSupported({...c, hardwareAcceleration: "prefer-software"})).supported) opt = {hardwareAcceleration: "prefer-software"}; } catch (e) { /* いつもの読み方 */ }
+    m.sink = new M.VideoSampleSink(tr, opt); m.key = file.name + "|" + file.size + "|" + file.lastModified;
     m.first = await tr.getFirstTimestamp();
     m.dur = Math.max(0, await tr.computeDuration() - m.first);
     m.fps = (await tr.computePacketStats(120)).averagePacketRate || 30;
@@ -331,7 +334,7 @@ const Videos = {
     (async () => {
       const crew = [shooter(), shooter()]; let movies = []; const t0 = performance.now(); let rest = 0, mark = 0;
       try {
-        const step = det.kind === "diff" ? 0 : 0.08;      // 変化量の判定だけは、続きのコマどうしを比べるので全部見る
+        const step = det.kind === "diff" ? 0 : 0.1;      // 変化量の判定だけは、続きのコマどうしを比べるので全部見る
         const r = await Scan.run(list, {step, det, cut: thr - 0.25}, (i, m, part, end) => {
           if (i !== file) { file = i; last = -1e9; prev = -1; Object.assign(job, {no: i + 1, name: list[i].name}); }
           if (part instanceof Error) { job.error = part.message; return; }
