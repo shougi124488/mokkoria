@@ -6,7 +6,7 @@
 <title>YOLO 枠の確認と修正</title>
 <meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/style.css">
+<link rel="stylesheet" href="src/style.css?v=6">
 </head>
 <body>
 <div class="top" role="tablist">
@@ -14,6 +14,7 @@
   <button role="tab" id="tabLabel" aria-controls="vLabel">2　枠を直す<small id="stLabel"></small></button>
   <span class="sp"></span>
   <span class="meta" id="model"></span>
+  <button id="bKeys">キー設定</button>
   <button id="bStore"></button>
 </div>
 
@@ -21,7 +22,10 @@
   <nav class="list" aria-label="動画一覧">
     <header id="vHead"></header>
     <button class="up blue" id="bUp">動画を追加</button>
+    <div class="del"><button id="bVidDel">1個削除</button><button id="bVidClear">全部削除</button></div>
+    <button class="wide" id="bVidPick" hidden></button>
     <ol id="vList"></ol>
+    <div class="grip" title="ドラッグで幅を変える（ダブルクリックで元の幅）"></div>
   </nav>
   <div class="info"><h1 id="vName"></h1><span class="meta opt" id="vMeta"></span></div>
   <main class="stage" id="vStage">
@@ -30,14 +34,24 @@
       <span>左上の「動画を追加」からも選べます。mp4 / mov / mkv / webm</span></div>
   </main>
   <div class="seek">
-    <button id="bPlay">再生</button>
-    <input type="range" id="seek" min="0" max="0" value="0" aria-label="再生位置">
-    <span class="meta" id="vTime"></span>
+    <div class="bar">
+      <button id="bBack5">5秒戻す <kbd data-k="Video.back5"></kbd></button>
+      <button id="bPlay">再生</button>
+      <button id="bFwd5">5秒進む <kbd data-k="Video.fwd5"></kbd></button>
+      <button class="blue" id="bShot">この場面を撮る <kbd data-k="Video.shot"></kbd></button>
+      <span class="meta" id="vTime"></span>
+      <span class="sp"></span>
+      <span class="meta">シークバー</span>
+      <button id="bTzOut" aria-label="シークバーを縮小">−</button><span class="meta" id="tzTxt"></span><button id="bTzIn" aria-label="シークバーを拡大">＋</button>
+    </div>
+    <div class="bar"><span class="meta" id="tA"></span><input type="range" id="seek" min="0" max="0" value="0" aria-label="再生位置"><span class="meta" id="tB"></span></div>
+    <div class="sb h" id="sbT" hidden><b></b></div>
   </div>
   <aside class="side">
     <h2>切り出し</h2>
     <div class="job" id="scanJob" hidden>
-      <span id="scanTxt"></span><progress id="scanBar"></progress><button id="bScanStop">中止</button>
+      <span id="scanTxt"></span><progress id="scanBar"></progress>
+      <div class="two"><button id="bPause">一時停止</button><button id="bScanStop">中止</button></div>
     </div>
     <button class="blue" id="bScanAll"><span>全部の動画を解析</span></button>
     <button id="bScanOne"><span>この動画だけ解析</span></button>
@@ -46,11 +60,25 @@
     <span class="meta" id="scoreTxt"></span>
     <h2>設定</h2>
     <div id="sliders" style="display:grid;gap:10px"></div>
-    <h2>バナーのテンプレ画像</h2>
-    <select id="banner" aria-label="バナーのテンプレ画像"></select>
+    <h2>バナーの見分け方</h2>
+    <select id="banner" aria-label="バナーの見分け方"></select>
     <button id="bMake"><span>範囲の中をテンプレにする</span></button>
     <button id="bBanner"><span>画像ファイルから追加</span></button>
     <button id="bDefaults"><span>設定を初期値に戻す</span></button>
+    <h2>バナーを学習させる</h2>
+    <p class="paths" id="lnTxt"></p>
+    <div class="job" id="lnJob" hidden>
+      <span id="lnJobTxt"></span><progress id="lnBar"></progress>
+      <div class="two"><button id="bLnPause">一時停止</button><button id="bLnStop">ここで切り上げる</button></div>
+    </div>
+    <button id="bCollect"><span>1. 候補を100枚集める</span></button>
+    <button id="bTeach"><span>2. あり・なしを選んで学習</span></button>
+    <div class="two">
+      <button id="bYes"><span>いまの場面はあり</span><kbd data-k="Video.yes"></kbd></button>
+      <button id="bNo"><span>なし</span><kbd data-k="Video.no"></kbd></button>
+    </div>
+    <button id="bLnOut"><span>学習データを書き出す</span></button>
+    <button id="bLnIn"><span>学習データを読み込む</span></button>
     <h2>動画の上での操作</h2>
     <dl>
       <dt>左ドラッグ</dt><dd>バナーが出る範囲を指定</dd>
@@ -58,7 +86,7 @@
       <dt>ホイール</dt><dd>しきい値を ±1段</dd>
       <dt>Space</dt><dd>再生 / 停止</dd>
       <dt>← →</dt><dd>1フレームずつ</dd>
-      <dt>N</dt><dd>次の動画</dd>
+      <dt>シークバーでホイール</dt><dd>シークバーの拡大 / 縮小</dd>
     </dl>
   </aside>
   <input type="file" id="fVideo" accept="video/*,.mkv,.mov,.mp4,.m4v,.webm,.ts" multiple hidden>
@@ -74,13 +102,21 @@
 
 <nav class="list" aria-label="画像一覧">
   <header id="listHead"></header>
+  <div class="seg" role="group" aria-label="表示する画像"><button id="bTodo"></button><button id="bDone"></button></div>
+  <div class="del"><button id="bRemove" title="いま開いている画像を削除">1枚削除</button><button id="bWipe">全部削除</button></div>
+  <button class="wide" id="bPickDel" hidden></button>
+  <button class="wide" id="bMove"></button>
+  <button class="wide" id="bBack" hidden></button>
   <ol id="list"></ol>
+  <div class="grip" title="ドラッグで幅を変える（ダブルクリックで元の幅）"></div>
 </nav>
 
 <main class="stage" id="stage">
   <canvas id="cv"></canvas>
+  <div class="sb h" id="sbH" hidden><b></b></div>
+  <div class="sb v" id="sbV" hidden><b></b></div>
   <div class="empty" id="empty" hidden>
-    <b>画像がまだありません</b>
+    <b id="emptyT"></b>
     <span>ここに画像をドラッグするか、ボタンから選んでください。</span>
     <button id="bImport2">画像を追加</button>
     <span>動画から作る場合は「1　動画を画像に」へ。</span>
@@ -90,21 +126,21 @@
 <aside class="side">
   <h2>描く枠のクラス</h2>
   <div class="cls" id="cls"></div>
-  <button id="bHead" aria-pressed="true"><span id="headTxt"></span><kbd>H</kbd></button>
+  <button id="bHead" aria-pressed="true"><span id="headTxt"></span><kbd data-k="Label.head"></kbd></button>
 
   <h2>この画像</h2>
-  <button class="save" id="bSave"><span>保存</span><kbd>S / Enter</kbd></button>
+  <button class="save" id="bSave"><span>保存して次へ</span><kbd data-k="Label.save"></kbd></button>
   <div class="two">
-    <button id="bPrev"><span>前へ</span><kbd>←</kbd></button>
-    <button id="bNext"><span>次へ</span><kbd>→</kbd></button>
+    <button id="bPrev"><span>前へ</span><kbd data-k="Label.prev"></kbd></button>
+    <button id="bNext"><span>次へ</span><kbd data-k="Label.next"></kbd></button>
   </div>
-  <button id="bInfer"><span>推論しなおす</span><kbd>I</kbd></button>
+  <button id="bInfer"><span>推論しなおす</span><kbd data-k="Label.infer"></kbd></button>
   <label class="sl"><span>推論のしきい値（低いほど多く出る）</span><output id="confOut"></output>
     <input type="range" id="conf" min="0.05" max="0.9" step="0.05"></label>
-  <button id="bHl"><span>黄色ハイライトを検出</span><kbd>G</kbd></button>
+  <button id="bHl"><span>黄色ハイライトを検出</span><kbd data-k="Label.hl"></kbd></button>
   <div class="two">
-    <button id="bUndo"><span>戻す</span><kbd>U</kbd></button>
-    <button id="bClear"><span>全消し</span><kbd>X</kbd></button>
+    <button id="bUndo"><span>戻す</span><kbd data-k="Label.undo"></kbd></button>
+    <button id="bClear"><span>枠を全部消す</span><kbd data-k="Label.clear"></kbd></button>
   </div>
 
   <h2>まとめて</h2>
@@ -112,13 +148,11 @@
     <span id="jobTxt"></span><progress id="jobBar"></progress>
     <button id="bStop">中止</button>
   </div>
-  <button id="bMissing"><span>ラベルの無い画像を推論</span><kbd>A</kbd></button>
-  <button id="bAll"><span>全画像を0から推論</span><kbd>R</kbd></button>
-  <button id="bImport"><span>画像を追加</span><kbd>F6</kbd></button>
-  <button id="bReload"><span>保存先を読み直す</span><kbd>F5</kbd></button>
-  <button id="bExport"><span>学習用データを書き出す（ZIP）</span></button>
-  <button id="bRemove"><span>この画像を削除</span><kbd>Del</kbd></button>
-  <button id="bWipe"><span>ブラウザの中のデータを全部消す</span></button>
+  <button id="bMissing"><span>ラベルの無い画像を推論</span><kbd data-k="Label.missing"></kbd></button>
+  <button id="bAll"><span>未確認の画像を0から推論</span><kbd data-k="Label.all"></kbd></button>
+  <button id="bImport"><span>画像を追加</span><kbd data-k="Label.add"></kbd></button>
+  <button id="bReload"><span>保存先を読み直す</span><kbd data-k="Label.reload"></kbd></button>
+  <button id="bExport"><span>画像とラベルを書き出す…</span></button>
 
   <h2>モデル</h2>
   <p class="paths" id="modelInfo"></p>
@@ -128,8 +162,8 @@
   <dl>
     <dt>左ドラッグ</dt><dd>枠を描く（Esc で取り消し）</dd>
     <dt>右クリック</dt><dd>その枠を消す</dd>
-    <dt>ホイール</dt><dd>ズーム</dd>
-    <dt>中ドラッグ</dt><dd>移動（Space＋左ドラッグも可）</dd>
+    <dt>ホイール</dt><dd>ズーム（最大40倍）</dd>
+    <dt>中ドラッグ</dt><dd>移動（Space＋左ドラッグ、下と右のバーでも）</dd>
   </dl>
 </aside>
 </div>
@@ -145,14 +179,34 @@
   <p id="stText"></p>
   <div><button value="no">閉じる</button><button type="button" id="bToIdb">ブラウザの中にする</button><button type="button" class="blue" id="bToDir">フォルダを選ぶ</button></div>
 </form></dialog>
+<dialog id="exDlg" class="wideDlg"><form method="dialog">
+  <h2>画像とラベルを書き出す</h2>
+  <label class="ck"><input type="checkbox" id="exBox" checked>enemy・head・ally の枠がある画像だけ</label>
+  <label class="ck"><input type="checkbox" id="exDone">確認済みの画像だけ</label>
+  <p id="exTxt"></p>
+  <div><button value="no">閉じる</button><button type="button" id="bExDir">フォルダに入れる</button><button type="button" class="blue" id="bExZip">学習用 ZIP</button></div>
+</form></dialog>
+<dialog id="kDlg" class="wideDlg"><form method="dialog">
+  <h2>キー設定</h2><p id="kTxt">変えたい操作のキーを押してから、新しいキーを押してください。</p>
+  <div class="keys" id="kList"></div>
+  <div><button type="button" id="bKeyReset">初期設定に戻す</button><button value="no">閉じる</button></div>
+</form></dialog>
+<dialog id="tDlg" class="big"><form method="dialog">
+  <h2>バナーがある場面を選ぶ</h2>
+  <p id="tTxt"></p>
+  <div class="act"><button type="button" id="bRestNo"></button><button type="button" id="bTClear">学習データを全部消す</button><span class="sp"></span><button value="no">閉じる</button><button type="button" class="blue" id="bLearn">学習する</button></div>
+  <div class="grid" id="tGrid"></div>
+</form></dialog>
 <input type="file" id="fImg" accept=".jpg,.jpeg,.png,.bmp" multiple hidden>
+<input type="file" id="fLearn" accept=".zip" hidden>
 <input type="file" id="fModel" accept=".onnx" hidden>
 
 <script src="assets/mediabunny.js"></script>
-<script src="assets/list.js"></script>
-<script src="src/worker.js"></script>
-<script src="src/core.js"></script>
-<script src="src/video.js"></script>
-<script src="src/ui.js"></script>
+<script src="assets/list.js?v=6"></script>
+<script src="src/worker.js?v=6"></script>
+<script src="src/core.js?v=6"></script>
+<script src="src/video.js?v=6"></script>
+<script src="src/learn.js?v=6"></script>
+<script src="src/ui.js?v=6"></script>
 </body>
 </html>
