@@ -6,7 +6,7 @@
 <title>YOLO 枠の確認と修正</title>
 <meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/style.css?v=9">
+<link rel="stylesheet" href="src/style.css?v=10">
 </head>
 <body>
 <div class="top" role="tablist">
@@ -74,6 +74,7 @@
     </div>
     <button id="bCollect"><span>1. 候補を100枚集める</span></button>
     <button id="bTeach"><span>2. あり・なしを選んで学習</span></button>
+    <button id="bSeeYes"><span id="seeYesT">「あり」の画像を見る</span></button>
     <div class="two">
       <button id="bYes"><span>いまの場面はあり</span><kbd data-k="Video.yes"></kbd></button>
       <button id="bNo"><span>なし</span><kbd data-k="Video.no"></kbd></button>
@@ -201,10 +202,15 @@
   <div><button type="button" id="bKeyReset">初期設定に戻す</button><button value="no">閉じる</button></div>
 </form></dialog>
 <dialog id="tDlg" class="big"><form method="dialog">
-  <h2>バナーがある場面を選ぶ</h2>
+  <h2 id="tH">バナーがある場面を選ぶ</h2>
+  <div class="seg4" id="tSeg" role="group" aria-label="表示する画像"></div>
   <p id="tTxt"></p>
   <div class="act"><button type="button" id="bRestNo"></button><button type="button" id="bTClear">学習データを全部消す</button><span class="sp"></span><button value="no">閉じる</button><button type="button" class="blue" id="bLearn">学習する</button></div>
   <div class="grid" id="tGrid"></div>
+  <div class="zoomv" id="tView" hidden>
+    <div class="act"><button type="button" id="bVBack">一覧に戻る</button><button type="button" id="bVPrev" aria-label="前の画像">←</button><button type="button" id="bVNext" aria-label="次の画像">→</button><span class="meta" id="vwTxt"></span><span class="sp"></span><button type="button" id="bVFlip"></button><button type="button" id="bVDel">学習データから消す</button></div>
+    <canvas id="vwCv"></canvas>
+  </div>
 </form></dialog>
 <input type="file" id="fImg" accept=".jpg,.jpeg,.png,.bmp" multiple hidden>
 <input type="file" id="fZip" accept=".zip" hidden>
@@ -212,12 +218,12 @@
 <input type="file" id="fModel" accept=".onnx" hidden>
 
 <script src="assets/mediabunny.js"></script>
-<script src="assets/list.js?v=9"></script>
-<script src="src/worker.js?v=9"></script>
-<script src="src/core.js?v=9"></script>
-<script src="src/video.js?v=9"></script>
-<script src="src/learn.js?v=9"></script>
-<script src="src/scan.js?v=9"></script>
-<script src="src/ui.js?v=9"></script>
+<script src="assets/list.js?v=10"></script>
+<script src="src/worker.js?v=10"></script>
+<script src="src/core.js?v=10"></script>
+<script src="src/video.js?v=10"></script>
+<script src="src/learn.js?v=10"></script>
+<script src="src/scan.js?v=10"></script>
+<script src="src/ui.js?v=10"></script>
 </body>
 </html>
