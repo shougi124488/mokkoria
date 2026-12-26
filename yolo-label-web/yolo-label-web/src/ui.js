@@ -42,7 +42,7 @@ async function open(i, note) {
   idx = (i + files.length) % files.length;
   const name = files[idx][0], my = ++token, c = cur = reset(name);
   drag = null; pan = null;
-  history.replaceState(null, "", "#" + enc(name));
+  history.replaceState(null, "", "#" + enc(name)); keepSpot();
   refresh(); markRow();
   try {
     const it = await Core.item(name);
@@ -228,10 +228,19 @@ async function saveDone() {
     if (cur || !files.length) say(`${n} を保存しました（枠 ${k} 個）。` + (files.length ? `残り ${files.length} 枚` : "未確認の画像はもうありません"), 4);
   } catch (e) { fail(e); } finally { navBusy = false; }
 }
+/* 「未確認」と「確認済み」それぞれで、最後に開いていた画像を覚えておく。切り替えや開き直しのあと、そこへ戻る */
+let spot = {};
+try { spot = JSON.parse(localStorage.getItem("spot") || "{}") || {}; } catch (e) { /* 先頭から */ }
+function keepSpot() { if (cur) { spot[view] = {name: cur.name, i: idx}; try { localStorage.setItem("spot", JSON.stringify(spot)); } catch (e) { /* 覚えられなくても使える */ } } }
+function backTo() {
+  const s = spot[view]; if (!s) return 0;
+  const i = files.findIndex(f => f[0] === s.name);
+  return i >= 0 ? i : clamp(s.i || 0, 0, Math.max(0, files.length - 1));      // その画像がもう無ければ、同じあたりの順番へ
+}
 async function setView(v) {
   if (v === view || !await save(false)) return;
-  clearTimeout(autoTimer); token++; cur = null; view = v; picked.clear(); idx = 0;
-  try { await loadState(); await open(0); } catch (e) { fail(e); }
+  clearTimeout(autoTimer); token++; cur = null; view = v; picked.clear();
+  try { await loadState(); await open(backTo()); } catch (e) { fail(e); }
 }
 const targets = () => picked.size ? files.map(f => f[0]).filter(n => picked.has(n)) : cur ? [cur.name] : [];
 /* 未確認 ⇔ 確認済み。チェックがあればその分、無ければいま開いている1枚 */
@@ -364,6 +373,13 @@ function syncChecks() {
   }
   refresh(); vrefresh();
 }
+/* 全部選ぶ / 全部はずす */
+function allBox(id, set, keys, text) {
+  const c = $(id), n = keys.filter(k => set.has(k)).length;
+  c.checked = keys.length > 0 && n === keys.length; c.indeterminate = n > 0 && !c.checked; c.disabled = !keys.length; $(id + "T").textContent = n ? `${n} ${text}を選択中` : "全部選ぶ";
+}
+$("allImg").onclick = e => { for (const f of files) e.target.checked ? picked.add(f[0]) : picked.delete(f[0]); syncChecks(); e.target.blur(); };
+$("allVid").onclick = e => { for (const f of Videos.files) e.target.checked ? pickedV.add(f) : pickedV.delete(f); syncChecks(); e.target.blur(); };
 const secs = ms => `${Math.floor(ms / 60000)}:${(ms % 60000 / 1000).toFixed(2).padStart(5, "0")}`;
 function buildList() {
   const ol = $("list"), top = ol.scrollTop, all = () => files.map(f => f[0]); ol.textContent = ""; rows = []; curRow = null;
@@ -415,6 +431,7 @@ function refresh() {
   const nx = picked.size, H = Core.hiddenCount;
   $("bTodo").textContent = `未確認 ${H.todo || 0}`; $("bDone").textContent = `確認済み ${H.done}`;
   $("bTodo").setAttribute("aria-pressed", view === "todo"); $("bDone").setAttribute("aria-pressed", view === "done");
+  allBox("allImg", picked, files.map(f => f[0]), "枚");
   $("bPickDel").textContent = `選んだ ${nx} 枚を削除`; $("bPickDel").hidden = !nx;
   $("bMove").textContent = (nx ? `選んだ ${nx} 枚を` : "この画像を") + (view === "todo" ? "確認済みにする" : "未確認に戻す"); $("bMove").disabled = !files.length;
   $("bBack").hidden = !H.out; $("bBack").textContent = `削除した ${H.out} 枚を戻す`;
@@ -699,7 +716,7 @@ function vrefresh() {
   $("vName").textContent = has ? f[0] : "動画がありません";
   $("vMeta").textContent = fr.img ? `${fr.fps.toFixed(1)}fps　${fr.total} フレーム` : "";
   $("bPlay").textContent = playing ? "停止" : "再生";
-  const pv = pickedV.size; $("bVidPick").textContent = `選んだ ${pv} 本を削除`; $("bVidPick").hidden = !pv; $("bVidPick").disabled = Core.scanJob.running || Learn.job.running;
+  allBox("allVid", pickedV, Videos.files, "本"); const pv = pickedV.size; $("bVidPick").textContent = `選んだ ${pv} 本を削除`; $("bVidPick").hidden = !pv; $("bVidPick").disabled = Core.scanJob.running || Learn.job.running;
   $("bScanOne").firstChild.textContent = pv ? `選んだ ${pv} 本を解析` : "この動画だけ解析";
   $("bBack5").disabled = $("bFwd5").disabled = !fr.img; learnText(); timeline();
   $("bVidDel").disabled = $("bVidClear").disabled = !has || !!(st.scan && st.scan.running);
@@ -805,7 +822,7 @@ function storeDialog() {
 async function switchStore(s) {
   Core.cancel = true; Scan.cancel(); view = "todo"; picked.clear();
   if (!await save(false)) return;
-  clearTimeout(autoTimer); cur = null; token++; idx = 0;
+  clearTimeout(autoTimer); cur = null; token++; idx = 0; spot = {};
   await Core.setStore(s); await loadState(); showStore(); await open(0);
 }
 async function useDir(dir) {
@@ -1135,7 +1152,7 @@ addEventListener("beforeunload", e => { if ((cur && cur.edited) || Core.scanJob.
     let last = ""; try { last = sessionStorage.getItem("tab"); } catch (e) { /* 覚えていなければ下で決める */ }
     showTab(TABS.includes(last) ? last : files.length ? "Label" : "Video");
     let want = ""; try { want = decodeURIComponent(location.hash.slice(1)); } catch (e) { /* 先頭から */ }
-    const first = Math.max(0, files.findIndex(f => f[0] === want));
+    const at = files.findIndex(f => f[0] === want), first = at >= 0 ? at : backTo();
     // 画面を先に使えるようにして、モデルは後から読む
     showModel("モデルを読み込んでいます…");
     const loading = Model.start();

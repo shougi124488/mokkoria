@@ -147,3 +147,4 @@ select{font:inherit;color:inherit;background:var(--raise);border:1px solid var(-
 .th span{display:block;padding:0 8px;background:var(--raise);font-size:13px;text-align:center}
 .th.yes{border-color:#50dc82}.th.yes span{background:#1f7a43}
 .th.no{border-color:#7a3a3a}.th.no canvas{opacity:.45}
+.all{margin:0 12px 6px 6px;padding:2px 0;font-size:13px;color:var(--mute);cursor:pointer}
