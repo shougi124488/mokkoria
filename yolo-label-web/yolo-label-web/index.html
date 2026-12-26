@@ -6,7 +6,7 @@
 <title>YOLO 枠の確認と修正</title>
 <meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/style.css?v=8">
+<link rel="stylesheet" href="src/style.css?v=9">
 </head>
 <body>
 <div class="top" role="tablist">
@@ -24,6 +24,7 @@
     <button class="up blue" id="bUp">動画を追加</button>
     <div class="del"><button id="bVidDel">1個削除</button><button id="bVidClear">全部削除</button></div>
     <button class="wide" id="bVidPick" hidden></button>
+    <label class="ck all"><input type="checkbox" id="allVid"><span id="allVidT"></span></label>
     <ol id="vList"></ol>
     <div class="grip" title="ドラッグで幅を変える（ダブルクリックで元の幅）"></div>
   </nav>
@@ -105,6 +106,7 @@
   <div class="seg" role="group" aria-label="表示する画像"><button id="bTodo"></button><button id="bDone"></button></div>
   <div class="del"><button id="bRemove" title="いま開いている画像を削除">1枚削除</button><button id="bWipe">全部削除</button></div>
   <button class="wide" id="bPickDel" hidden></button>
+  <label class="ck all"><input type="checkbox" id="allImg"><span id="allImgT"></span></label>
   <button class="wide" id="bMove"></button>
   <button class="wide" id="bBack" hidden></button>
   <ol id="list"></ol>
@@ -210,12 +212,12 @@
 <input type="file" id="fModel" accept=".onnx" hidden>
 
 <script src="assets/mediabunny.js"></script>
-<script src="assets/list.js?v=8"></script>
-<script src="src/worker.js?v=8"></script>
-<script src="src/core.js?v=8"></script>
-<script src="src/video.js?v=8"></script>
-<script src="src/learn.js?v=8"></script>
-<script src="src/scan.js?v=8"></script>
-<script src="src/ui.js?v=8"></script>
+<script src="assets/list.js?v=9"></script>
+<script src="src/worker.js?v=9"></script>
+<script src="src/core.js?v=9"></script>
+<script src="src/video.js?v=9"></script>
+<script src="src/learn.js?v=9"></script>
+<script src="src/scan.js?v=9"></script>
+<script src="src/ui.js?v=9"></script>
 </body>
 </html>
