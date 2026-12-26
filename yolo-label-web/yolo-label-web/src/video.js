@@ -153,13 +153,18 @@ class Movie {
     if (!tr) throw new Error(`${file.name} に映像がありません`);
     if (!self.VideoDecoder) throw new Error("このブラウザは動画の解析に対応していません。新しい Chrome か Edge を使ってください");
     if (!await tr.canDecode()) throw new Error(`${file.name} の映像形式（${await tr.getCodec() || "不明"}）はこのブラウザで再生できません` + mp4);
-    m.sink = new M.VideoSampleSink(tr);
+    m.tr = tr; m.sink = new M.VideoSampleSink(tr); m.key = file.name + "|" + file.size + "|" + file.lastModified;
     m.first = await tr.getFirstTimestamp();
     m.dur = Math.max(0, await tr.computeDuration() - m.first);
     m.fps = (await tr.computePacketStats(120)).averagePacketRate || 30;
     m.total = Math.max(1, Math.round(m.dur * m.fps));
     m.pos = -1; m.it = null;
     return m;
+  }
+  /* t 秒より前で一番近いキーフレームの時刻 */
+  async keyBefore(t) {
+    this.pk = this.pk || new Mediabunny.EncodedPacketSink(this.tr);
+    const k = await this.pk.getKeyPacket(this.first + t, {metadataOnly: true}); return k ? k.timestamp - this.first : 0;
   }
   async drop() { const it = this.it; this.it = null; if (it) await it.return(); }
   /* n 番目のコマ。続きなら順に読み、飛んだときだけ頭出しする。無ければ null */
@@ -264,6 +269,9 @@ const Videos = {
   async shoot(m, sample, store, manual) {
     const [c, g] = newCanvas(sample.displayWidth, sample.displayHeight), ts = sample.timestamp - m.first;
     sample.draw(g, 0, 0); sample.close();
+    return this.store1(m, c, ts, store, manual);
+  },
+  async store1(m, c, ts, store, manual) {
     const blob = await c.convertToBlob({type: "image/jpeg", quality: 1});
     if (Core.store !== store) throw new Error("保存先が変わったため止めました");
     const r = await Core.addShot(`${stemOf(m.file.name)}_${String(Math.round(ts * 1000)).padStart(9, "0")}ms.jpg`, blob);
@@ -294,39 +302,68 @@ const Videos = {
     try { return await Learn.add(s, file.name, t, y); } finally { s.close(); }
   },
 
-  /* 解析。見つけたコマの lead 秒前を画像にする */
+  /* 見分け方を、ワーカーに渡せる形にする */
+  async spec(cfg) {
+    const d = await this.detector(cfg);
+    if (d instanceof LearnDetector) return {kind: "learn", model: Learn.model};
+    return {kind: d.m ? "tpl" : "diff", cfg, tpl: await this.template()};
+  },
+  /* 解析。バナーの範囲だけを高速に見て、見つけた時刻の lead 秒前を画像にする */
   async scan(list) {
     if (Core.scanJob.running) throw new Error("いま解析中です");
-    await this.detector(this.cfg); const cfg = {...this.cfg}, store = Core.store;
-    const job = Core.scanJob = {running: true, no: 1, count: list.length, name: list[0].name, pos: 0, total: 0, saved: 0, again: 0, error: "", cancelled: false};
+    const cfg = {...this.cfg}, det = await this.spec(cfg), store = Core.store, thr = (await this.detector(cfg)).threshold;
+    const job = Core.scanJob = {running: true, no: 1, count: list.length, name: list[0].name, pos: 0, total: 0, saved: 0, again: 0, error: "", cancelled: false, speed: 0};
     Core.cancel = Core.paused = false;
-    (async () => {
-      for (const [i, f] of list.entries()) {
-        Object.assign(job, {no: i + 1, name: f.name, pos: 0, total: 0});
-        try { await this.scanOne(f, await this.detector(cfg), cfg, job, store); }
-        catch (e) { console.warn(e); job.error = e.message || String(e); if (Core.store !== store) break; }
-        if (Core.cancel) break;
+    const stopped = () => Core.cancel || Core.store !== store, shots = []; let last = -1e9, prev = -1, file = -1, active = 0, wake = null, over = false;
+    // 写真の取り出しは、見回りを待たせないように別に進める
+    const shooter = async () => {
+      while (true) {
+        if (stopped()) return;
+        const h = shots.shift();
+        if (!h) { if (over) return; await new Promise(r => { const w = wake; wake = () => { if (w) w(); r(); }; }); continue; }
+        active++;
+        try { const r = await this.shootHit(h, cfg, thr, det.kind, store); if (r) { if (r.added) job.saved++; else job.again++; } }
+        catch (e) { console.warn(e); job.error = e.message || String(e); }
+        active--;
       }
+    };
+    const poke = () => { const w = wake; wake = null; if (w) w(); };
+    (async () => {
+      const crew = [shooter(), shooter()]; let movies = []; const t0 = performance.now(); let rest = 0, mark = 0;
+      try {
+        const step = det.kind === "diff" ? 0 : 0.08;      // 変化量の判定だけは、続きのコマどうしを比べるので全部見る
+        const r = await Scan.run(list, {step, det, cut: thr - 0.25}, (i, m, part, end) => {
+          if (i !== file) { file = i; last = -1e9; prev = -1; Object.assign(job, {no: i + 1, name: list[i].name}); }
+          if (part instanceof Error) { job.error = part.message; return; }
+          for (const [t, s] of part) {
+            if (s >= thr && t - last >= cfg.cooldown - 1e-6) { last = t; shots.push({m, t, prev: step && prev >= 0 && t - prev < step * 3 ? prev : t}); poke(); }
+            prev = t;
+          }
+        }, (at, total) => {
+          const now = performance.now(); if (Core.paused) rest += now - (mark || now); mark = now;
+          job.pos = at; job.total = total; job.speed = at / Math.max(0.5, (now - t0 - rest) / 1000);
+        }, stopped);
+        movies = r.movies;
+      } catch (e) { console.warn(e); job.error = e.message || String(e); }
+      over = true; poke(); await Promise.all(crew);
+      for (const m of movies) await m.close().catch(() => {});
+      if (Core.store !== store) job.error = "保存先が変わったため止めました";
       job.cancelled = Core.cancel; job.running = false;
     })();
   },
-  async scanOne(file, det, cfg, job, store) {
-    const m = await Movie.open(file);
-    job.total = m.total;
-    let last = -1e9, breath = performance.now();
-    try {
-      for await (const s of m.sink.samples()) {
-        const t = s.timestamp - m.first, score = det.score(s, det.threshold - 0.25);
-        s.close(); job.pos++;
-        if (score >= det.threshold && t - last >= cfg.cooldown - 1e-6) {
-          last = t;
-          const p = await m.sink.getSample(m.first + Math.max(0, t - cfg.lead) + 1e-6);
-          if (p) { const r = await this.shoot(m, p, store); if (r.added) job.saved++; else job.again++; }
-        }
-        while (Core.paused && !Core.cancel) await new Promise(r => setTimeout(r, 100));
-        if (Core.cancel) break;
-        if (performance.now() - breath > 12) { await new Promise(r => setTimeout(r)); breath = performance.now(); }  // 画面を固めない
+  /* 見つけた時刻のまわりを1コマずつ見て出はじめを決め、その lead 秒前のコマを保存する。
+     動画を読むのは1回で済むよう、候補のコマ（多くても数枚）を写しておき、出はじめが決まったら選ぶ */
+  async shootHit({m, t, prev}, cfg, thr, kind, store) {
+    if (prev >= t || kind === "diff") { const p = await m.sink.getSample(m.first + Math.max(0, t - cfg.lead) + 1e-6); return p && this.shoot(m, p, store); }
+    const det = await this.detector(cfg), snaps = []; let at = t;
+    for await (const s of m.sink.samples(m.first + Math.max(0, prev - cfg.lead) + 1e-6, m.first + t + 1e-4)) {
+      const u = s.timestamp - m.first;
+      if (u <= t - cfg.lead + 1e-4 || !snaps.length) {
+        const [c, g] = newCanvas(s.displayWidth, s.displayHeight); s.draw(g, 0, 0); snaps.push({u, c});
       }
-    } finally { await m.close(); }
+      const ok = u > prev + 1e-4 && det.score(s, thr - 0.25) >= thr; s.close(); if (ok) { at = u; break; }
+    }
+    const hit = snaps.filter(x => x.u <= Math.max(0, at - cfg.lead) + 1e-4).pop() || snaps[0];
+    return hit && this.store1(m, hit.c, hit.u, store);
   }
 };

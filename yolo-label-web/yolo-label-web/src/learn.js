@@ -147,29 +147,18 @@ const Learn = {
     const job = this.job = {running: true, name: "", pos: 0, total: 1, note: "場面を調べています"}; this.cancel = false;
     let movies = [];
     try {
-      let dur = 0;
-      for (const f of files) { const m = await Movie.open(f); movies.push(m); dur += m.dur; }
-      const step = Math.max(0.25, dur / 6000), all = []; let size = null, breath = performance.now(), base = 0;
-      job.total = dur;
-      for (const m of movies) {
-        job.name = m.file.name; let next = 0; const ring = [];
-        for await (const s of m.sink.samples()) {
-          const t = s.timestamp - m.first;
-          if (t >= next) {
-            size = size || featSize(region, s.displayWidth, s.displayHeight);
-            const x = this.readSample(s, region, size); next = t + step;
-            // まだ手がかりが無いときのために「2秒前からの変わりぐあい」も取っておく
-            const o = ring.length ? ring[0].x : x; let d = 0; for (let i = 0; i < x.length; i++) d += Math.abs(x[i] - o[i]);
-            ring.push({t, x}); while (ring.length > 1 && ring[1].t <= t - 2) ring.shift();
-            all.push({m, t, x, c: d});
-          }
-          s.close(); job.pos = base + t;
-          if (this.cancel) break;
-          while (Core.paused && !this.cancel) await new Promise(r => setTimeout(r, 100));
-          if (performance.now() - breath > 12) { await new Promise(r => setTimeout(r)); breath = performance.now(); }
+      let known = 0; for (const f of files) { const m = await Movie.open(f); known += m.dur; await m.close(); }
+      const all = [], ring = []; let who = null;
+      const r = await Scan.run(files, {step: Math.max(0.25, known / 6000), region: region.slice()}, (i, m, part) => {
+        if (part instanceof Error) throw part;
+        if (m !== who) { who = m; ring.length = 0; }
+        for (const [t, x] of part) {                 // まだ手がかりが無いときのために「2秒前からの変わりぐあい」も取っておく
+          const o = ring.length ? ring[0].x : x; let d = 0; for (let k = 0; k < x.length; k++) d += Math.abs(x[k] - o[k]);
+          ring.push({t, x}); while (ring.length > 1 && ring[1].t <= t - 2) ring.shift();
+          all.push({m, t, x, c: d, o});
         }
-        base += m.dur; if (this.cancel) break;
-      }
+      }, (at, total) => { job.pos = at; job.total = total; }, () => this.cancel);
+      movies = r.movies; const size = r.size; job.name = "";
       if (!all.length) return 0;
       const near = (a, v, t, gap) => a.some(p => p.v === v && Math.abs(p.t - t) < gap);
       const pos = this.list.filter(s => s.y === 1);
@@ -182,7 +171,16 @@ const Learn = {
         }
         for (let i = 0; i < 300; i++) { X.push(all[Math.floor(i * all.length / 300)].x); y.push(-1); q.push(0.2); }
         const w = svm(X, y, q); for (const a of all) a.s = dot(w, a.x);
-      } else for (const a of all) a.s = a.c;
+      } else {
+        // 見本が無いときは「同じ変わり方が、離れた時刻に何度も出てくる」場面を上に置く（バナーは毎回同じ形で出るため）
+        const top = []; for (const a of [...all].sort((p, q) => q.c - p.c)) { if (top.length >= 450) break; if (!top.some(b => b.m === a.m && Math.abs(b.t - a.t) < 0.4)) top.push(a); }
+        for (const a of top) { const v = a.x.map((x, k) => x - a.o[k]), n = Math.sqrt(dot(v, v)) || 1; a.v = v.map(x => x / n); }
+        for (const a of top) { const q = top.filter(b => b.m !== a.m || Math.abs(b.t - a.t) > 4).map(b => dot(a.v, b.v)).sort((x, y) => y - x).slice(0, 6); a.r = q.length ? q.reduce((x, y) => x + y, 0) / q.length : 0; }
+        // 出たときと消えたときは変わり方が逆で、どちらも繰り返す。輪郭が増えたほう（出たとき）を優先する
+        const ink = x => { let e = 0; for (let k = 0; k < x.length - 1; k++) if (k % CELL_F < BINS) e += x[k]; return e; };
+        for (const a of all) a.s = a.r === undefined ? -1 : a.r + (ink(a.x) > ink(a.o) ? 0.15 : 0);
+        for (const a of top) delete a.v;
+      }
       const picks = [], take = (src, n, gap) => { for (const a of src) { if (n <= 0) break; const v = a.m.file.name; if (near(picks, v, a.t, gap) || near(this.list, v, a.t, 0.3)) continue; picks.push({...a, v}); n--; } };
       take([...all].sort((a, b) => b.s - a.s), Math.round(count * 0.65), 0.7);
       let seed = 11; const rnd = () => (seed = seed * 48271 % 2147483647) / 2147483647;

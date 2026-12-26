@@ -142,7 +142,7 @@ const Model = {
   async start() {
     await Promise.all(ASSETS.map(a => loadScript("assets/" + a)));
     const own = await DB.get("kv", "model").catch(() => null);
-    const [src, wasm, built] = await Promise.all([unpack("ort"), unpack("ort-wasm"), unpack("model")]);
+    const [src, wasm, built] = await Promise.all([unpack("ort"), unpack("ort-wasm"), unpack(MODEL_KEY)]);
     this.builtin = built;
     const code = new TextDecoder().decode(src) + "\n;(" + workerMain + ")();";
     this.worker = new Worker(URL.createObjectURL(new Blob([code], {type: "text/javascript"})));
@@ -152,12 +152,39 @@ const Model = {
     };
     this.worker.onerror = e => { for (const w of this.wait.values()) w[1](new Error(e.message || "推論の部品を起動できません")); this.wait.clear(); };
     const cpu = new URLSearchParams(location.search).has("cpu");
-    try { await this.use(own ? own.name : MODEL_NAME, own ? own.bytes : built, wasm, cpu); }
-    catch (e) { if (!own) throw e; await this.use(MODEL_NAME, built, null, cpu); }
+    const name = own ? own.name : MODEL_NAME, up = await DB.get("kv", "patch").catch(() => null), fit = up && up.base === name ? up : null;
+    try { await this.use(name, own ? own.bytes : built, wasm, cpu, fit); }
+    catch (e) { if (!own && !fit) throw e; await this.use(MODEL_NAME, built, null, cpu); }
   },
-  async use(name, bytes, wasm = null, cpu = false) {
-    const r = await this.call("load", {wasm, bytes, cpu}, wasm ? [wasm.buffer] : []);
-    Object.assign(this, {name, gpu: r.gpu, why: r.why, names: r.names, map: r.names.map(n => mapClass(n || ""))});
+  /* up: 確認済みの画像で更新した最後の層 {base, head, info} */
+  async use(name, bytes, wasm = null, cpu = false, up = null) {
+    const r = await this.call("load", {wasm, bytes, cpu, patch: up && up.head}, wasm ? [wasm.buffer] : []);
+    Object.assign(this, {name, canTrain: r.canTrain, untrained: up ? r.untrained.filter(n => !up.info.classes.includes(n)) : r.untrained, info: up && up.info, gpu: r.gpu, why: r.why, names: r.names, map: r.names.map(n => mapClass(n || ""))});
+  },
+  /* items: [{key, blob, boxes, hold}]。hold=true の画像は学習に使わず、更新前後の比較だけに使う */
+  async update(items, tick) {
+    const back = CLASSES.map((c, i) => this.map.indexOf(i)), conv = b => b.filter(x => back[x[0]] >= 0).map(x => [back[x[0]], ...x.slice(1)]);
+    const tr = items.filter(x => !x.hold), te = items.filter(x => x.hold), all = tr.length * 2 + te.length, FIT = 4 * 3 * 260; let n = 0;
+    const load = async x => ({key: x.key, blob: await x.blob(), boxes: conv(x.boxes)});
+    const part = (a, note) => tick(a, note);
+    await this.call("ftStart");
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        for (const x of tr) { await this.call("ftAdd", await load(x)); part(++n / all * 0.5 + pass * 0.25, "画像を見ています"); if (this.stop) throw new Error("中止しました"); }
+        const done = this.call("ftFit"); let run = true; done.finally(() => { run = false; }).catch(() => {});
+        while (run) { const s = await this.call("ftStep"); part(n / all * 0.5 + Math.min(1, s / FIT) * 0.5, "学習しています"); await new Promise(r => setTimeout(r, 300)); }
+        await done;
+      }
+      const sum = [0, 1].map(() => this.names.map(() => [0, 0, 0]));
+      for (const x of te) { const r = await this.call("ftEval", {...await load(x), conf: this.conf}); r.forEach((a, i) => a.forEach((v, c) => v.forEach((z, k) => { sum[i][c][k] += z; }))); part(++n / all * 0.5 + 0.5, "更新前と比べています"); }
+      const f1 = a => { const [g, h, p] = a.reduce((s, v) => s.map((x, i) => x + v[i]), [0, 0, 0]); return g + p ? 2 * h / (g + p) : 0; };
+      const [b, a] = sum.map(f1), info = {n: tr.length, hold: te.length, before: sum[0], after: sum[1], f1: [b, a], names: this.names, better: a > b + 0.005,
+        classes: this.names.filter((x, c) => tr.some(t => conv(t.boxes).some(z => z[0] === c))), at: Date.now()};
+      if (!info.better) { await this.call("ftEnd"); return info; }
+      const head = await this.call("ftApply"), base = this.name; this.info = info; this.untrained = this.untrained.filter(n => !info.classes.includes(n));
+      await DB.put("kv", "patch", {base, head, info});
+      return info;
+    } catch (e) { this.worker.postMessage({op: "ftStop"}); await this.call("ftEnd").catch(() => {}); throw e; }
   },
   async infer(blob) {
     const r = await this.call("infer", {blob, conf: this.conf});
@@ -322,6 +349,38 @@ const Core = {
     const have = boxes.filter(b => b[0] === HL).map(b => b.slice(1)), add = [];
     for (const b of found) if (!have.some(x => boxIou(x, b) > 0.6)) { have.push(b); add.push([HL, ...b]); }
     return {found: found.length, boxes: add};
+  },
+
+  /* 学習に使える確認済みの画像。5枚に1枚は、効果を確かめるために取っておく */
+  async lessons() {
+    const names = (await this.exportable({done: true})), out = [];
+    for (const n of names) {
+      const t = await this.store.label(stemOf(n)); let h = 7; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 9973;
+      out.push({key: n, h, text: t, blob: async () => (await this.frame(n)).blob});
+    }
+    out.sort((a, b) => a.h - b.h); out.forEach((x, i) => { x.hold = i % 5 === 2; });
+    return out;
+  },
+  /* 書き出した ZIP（images / labels / data.yaml）を読み込み、確認済みとして足す */
+  async importDataset(blob, progress) {
+    const z = await readZip(blob), keys = [...z.keys()].filter(k => !k.includes("__MACOSX")), imgs = keys.filter(k => IMG_RE.test(k)), lab = new Map(keys.filter(k => /\.txt$/i.test(k)).map(k => [stemOf(k.split("/").pop()), k]));
+    const yk = keys.find(k => /data\.ya?ml$/.test(k)); let map = null;
+    if (yk) {                                       // クラスの番号が違うデータは、名前を見てこのツールの番号に直す
+      const y = await z.get(yk).text(), list = [...y.matchAll(/^\s+(\d+)\s*:\s*['"]?([^'"\n#]+)/gm)].map(m => [+m[1], m[2]]), inl = /names\s*:\s*\[([^\]]*)\]/.exec(y), dash = y.includes("names:") ? [...y.slice(y.indexOf("names:")).matchAll(/^\s*-\s*['"]?([^'"\n#]+)/gm)].map(m => m[1]) : [];
+      const names = list.length ? list : (inl ? inl[1].split(",") : dash).map((n, i) => [i, n.replace(/['"]/g, "")]);
+      if (names.length) map = new Map(names.map(([i, n]) => [i, mapClass(n)]));
+    }
+    const got = []; let same = 0;
+    for (const [i, k] of imgs.entries()) {
+      const base = k.split("/").pop(), l = lab.get(stemOf(base)); if (!l) continue;
+      const text = (await z.get(l).text()).split(/\r?\n/).map(s => { const m = /^\s*(\d+)(\s.*)$/.exec(s); if (!m) return ""; const c = map ? map.get(+m[1]) : +m[1]; return c === null || c === undefined ? "" : c + m[2] + "\n"; }).join("");
+      const type = /png$/i.test(base) ? "image/png" : /bmp$/i.test(base) ? "image/bmp" : "image/jpeg", r = await this.addImage(base, new Blob([z.get(k)], {type}));
+      if (!r.added && this.hidden[r.name] === "done") { same++; continue; }        // もう確認済みのものは、いまの枠を優先する
+      await this.store.putLabel(stemOf(r.name), text); got.push(r.name); progress(i + 1, imgs.length);
+    }
+    if (!got.length && !same) throw new Error("画像とラベルの組が見つかりません。「画像とラベルを書き出す…」の ZIP か、同じ形（images と labels）の ZIP を選んでください");
+    await this.hide(got, "done");
+    return {added: got.length, same};
   },
 
   /* ---- 学習用データの書き出し（ZIP） ---- */

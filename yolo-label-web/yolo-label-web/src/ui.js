@@ -428,7 +428,7 @@ function refresh() {
   });
   const ed = !!can();
   for (const id of ["bSave", "bHl"]) $(id).disabled = !ed;
-  $("bInfer").disabled = !ed || !Model.name;
+  $("bInfer").disabled = !ed || !Model.name || ftRun; $("bUpdate").disabled = !Model.name || ftRun; $("bModel").disabled = $("bModel0").disabled = $("bUnpatch").disabled = $("bOnnx").disabled = !Model.name || ftRun;
   $("bUndo").disabled = !ed || !cur.undo.length;
   $("bClear").disabled = !ed || !cur.boxes.length;
   $("bPrev").disabled = $("bNext").disabled = !files.length;
@@ -583,9 +583,10 @@ async function showTab(t) {
 function showModel(text) {
   $("model").textContent = text || (Model.name ? `モデル: ${Model.name}（${Model.gpu ? "GPU" : "CPU"}）` : "モデル: なし");
   if (!Model.name) return;
-  const miss = CLASSES.filter((c, i) => !Model.map.includes(i)).map(c => c.name);
-  $("modelInfo").textContent = `${Model.name}　見つけるもの: ${Model.names.join(", ")}` + (miss.length ? `　（${miss.join(", ")} は手で描いてください）` : "") + (Model.why ? `　GPU を使えない理由: ${Model.why}` : "");
-  $("bModel0").hidden = Model.name === MODEL_NAME;
+  const know = Model.names.filter(n => !Model.untrained.includes(n)), miss = CLASSES.map(c => c.name).filter((n, i) => !Model.map.some((m, k) => m === i && know.includes(Model.names[k]))), I = Model.info;
+  $("modelInfo").textContent = `${Model.name}　見つけるもの: ${know.join(", ")}` + (miss.length ? `　（${miss.join(", ")} は手で描いてください）` : "") + (Model.why ? `　GPU を使えない理由: ${Model.why}` : "");
+  if (I) $("modelInfo").textContent += `\n更新済み（${I.n} 枚で学習）。${ftText(I)}`;
+  $("bModel0").hidden = Model.name === MODEL_NAME; $("bUnpatch").hidden = !I;
 }
 // 解析の進み具合が変わったとき（どのタブにいても呼ばれる）
 async function jobsChanged(old, j) {
@@ -597,7 +598,7 @@ async function jobsChanged(old, j) {
   const ln = Learn.job; $("lnJob").hidden = !ln.running; $("bPause").textContent = $("bLnPause").textContent = Core.paused ? "再開" : "一時停止";
   if (ln.running) { $("lnJobTxt").textContent = `${ln.note}　${ln.name}`; $("lnBar").max = ln.total || 1; $("lnBar").value = ln.pos; }
   if (s.running) {
-    $("scanTxt").textContent = `${s.name}　保存 ${s.saved} 枚`;
+    $("scanTxt").textContent = `${s.name}　保存 ${s.saved} 枚` + (s.speed > 1 ? `　${Math.round(s.speed)}倍速` : "");
     $("scanBar").max = s.total || 1; $("scanBar").value = s.pos;
   }
   if ((s.saved || 0) !== (os.saved || 0) && s.saved || (os.running && !s.running)) await newImages();
@@ -802,7 +803,7 @@ function storeDialog() {
   $("stDlg").showModal();
 }
 async function switchStore(s) {
-  Core.cancel = true; view = "todo"; picked.clear();
+  Core.cancel = true; Scan.cancel(); view = "todo"; picked.clear();
   if (!await save(false)) return;
   clearTimeout(autoTimer); cur = null; token++; idx = 0;
   await Core.setStore(s); await loadState(); showStore(); await open(0);
@@ -835,13 +836,49 @@ $("fModel").onchange = async e => {
   say("モデルを読み込んでいます…", 120);
   try {
     const bytes = new Uint8Array(await f.arrayBuffer());
-    await Model.use(f.name, bytes); showModel(); refresh();
-    await DB.put("kv", "model", {name: f.name, bytes});
+    await Model.use(f.name, bytes);
+    await DB.put("kv", "model", {name: f.name, bytes}); await DB.del("kv", "patch"); showModel(); refresh();
     say(`モデルを ${f.name} に替えました。次に開いたときも使います`, 5);
   } catch (x) { fail(new Error("モデルを替えられませんでした。" + x.message)); }
 };
+/* ---- 確認済みの画像でモデルを更新 ---- */
+let ftRun = false;
+const ftText = I => `学習に使っていない ${I.hold} 枚で比べた結果: ` + I.names.map((n, c) => { const b = I.before[c], a = I.after[c]; return a[0] ? `${n} ${a[0]}個中 ${b[1]}→${a[1]}個を発見（まちがい ${b[2] - b[1]}→${a[2] - a[1]}個）` : ""; }).filter(Boolean).join("、");
+async function updateModel() {
+  if (ftRun) return;
+  try {
+    if (!await save(false)) return;
+    if (!Model.canTrain) return fail(new Error("いまのモデルは更新に対応していません。「最初のモデルに戻す」を押してから使ってください"));
+    const all = await Core.lessons(), boxed = all.filter(x => x.text.trim()).length;
+    if (boxed < 10) return say(`枠のある「確認済み」の画像が10枚以上必要です（いま ${boxed} 枚）。100枚以上あると効果が出やすくなります`, 8);
+    if (!await ask("モデルを更新しますか？", `確認済みの ${all.length} 枚を使って、いまのモデルを学習しなおします。5枚に1枚は学習に使わず、更新の前後を比べるのに使います。\n\n前より良くならなかったときは、モデルを変えません。更新したあとも、いつでも前に戻せます。`, "更新する")) return;
+    ftRun = true; Model.stop = false; $("ftJob").hidden = false; refresh();
+    const items = []; for (const x of all) { const f = await Core.frame(x.key); items.push({...x, boxes: parseLabel(x.text, f.w, f.h)}); }
+    const t0 = performance.now();
+    const r = await Model.update(items, (a, note) => { const el = (performance.now() - t0) / 1000, left = a > 0.05 ? el / a * (1 - a) : 0; $("ftBar").value = a; $("ftTxt").textContent = note + (left ? `　残り 約${left < 60 ? Math.ceil(left / 10) * 10 + "秒" : Math.ceil(left / 60) + "分"}` : ""); });
+    showModel(); say((r.better ? "モデルを更新しました。" : "前より良くならなかったので、モデルは変えていません。確認済みの画像を増やしてから試してください。") + ftText(r), 30);
+  } catch (e) { if (e.message === "中止しました") say("更新を中止しました。モデルは前のままです"); else fail(new Error("モデルを更新できませんでした。" + e.message)); }
+  ftRun = false; $("ftJob").hidden = true; refresh();
+}
+async function unpatch() {
+  if (!await ask("更新する前に戻しますか？", "確認済みの画像で更新した内容を消します。画像とラベルは残るので、もう一度更新できます。", "戻す")) return;
+  try { say("モデルを読み込んでいます…", 60); await DB.del("kv", "patch"); const own = await DB.get("kv", "model"); await Model.use(Model.name, own ? own.bytes : Model.builtin); showModel(); refresh(); say("更新する前のモデルに戻しました"); } catch (e) { fail(e); }
+}
+async function onnxOut() {
+  try { const b = await Model.call("bytes"), a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([b])); a.download = stemOf(Model.name) + (Model.info ? "_updated" : "") + ".onnx"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); say(a.download + " に書き出しました。ほかのブラウザの「別のモデル（.onnx）に替える」で使えます", 8); } catch (e) { fail(e); }
+}
+$("fZip").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  try {
+    if (!await save(false)) return;
+    say("ZIP を読み込んでいます…", 600); const had = files.length;
+    const r = await Core.importDataset(f, (i, m) => { if (i % 10 === 0) say(`読み込んでいます ${i} / ${m}`, 600); });
+    await loadState(cur && cur.name); if (!had) await open(0); else { markRow(); refresh(); }
+    say(`${r.added} 枚を「確認済み」に足しました` + (r.same ? `（${r.same} 枚はもうあったので、いまの枠のまま）` : ""), 8);
+  } catch (x) { fail(x); }
+};
 async function builtinModel() {
-  try { say("モデルを読み込んでいます…", 120); await Model.use(MODEL_NAME, Model.builtin); await DB.del("kv", "model"); showModel(); refresh(); say("最初のモデルに戻しました"); } catch (e) { fail(e); }
+  try { say("モデルを読み込んでいます…", 120); await Model.use(MODEL_NAME, Model.builtin); await DB.del("kv", "model"); await DB.del("kv", "patch"); showModel(); refresh(); say("最初のモデルに戻しました"); } catch (e) { fail(e); }
 }
 $("conf").oninput = e => { Model.conf = +e.target.value; $("confOut").textContent = Model.conf.toFixed(2); try { localStorage.setItem("conf", Model.conf); } catch (x) { /* 覚えられなくても使える */ } };
 /* シークバーの拡大。tz=倍率, tw=見えている範囲の先頭のコマ */
@@ -983,19 +1020,19 @@ async function scan(list) {
 
 /* ---- ボタンとキー ---- */
 const toggleHead = () => { headAuto = !headAuto; refresh(); };
-const pause = () => { Core.paused = !Core.paused; poll(); };
+const pause = () => { Scan.pause(!Core.paused); poll(); };
 const pickImg = () => $("fImg").click();
 const actions = {bSave: saveDone, bBack: bringBack, bPrev: () => go(-1), bNext: () => go(1), bInfer: rerun,
   bHl: highlight, bUndo: undo, bClear: clearAll, bHead: toggleHead, bMissing: () => batch("missing"),
   bAll: () => batch("all"), bImport: pickImg, bImport2: pickImg, bRemove: removeImage, bPickDel: removePicked, bWipe: wipe,
   bTodo: () => setView("todo"), bDone: () => setView("done"), bMove: moveImages,
   bStore: storeDialog, bModel: () => $("fModel").click(), bModel0: builtinModel, bReload: reload,
-  bExport: exportDialog, bKeys: keyDialog,
+  bExport: exportDialog, bUpdate: updateModel, bFtStop: () => { Model.stop = true; Model.worker.postMessage({op: "ftStop"}); }, bUnpatch: unpatch, bOnnx: onnxOut, bInZip: () => $("fZip").click(), bKeys: keyDialog,
   bUp: () => $("fVideo").click(), bVidDel: () => removeVideos([Videos.files[vi]]), bVidPick: () => removeVideos(Videos.files.filter(f => pickedV.has(f))),
   bVidClear: () => removeVideos(Videos.files.slice()), bBanner: () => $("fBanner").click(), bPlay: play, bShot: shoot, bMake: makeBanner,
   bBack5: () => skip(-5), bFwd5: () => skip(5), bTzIn: () => zoomTime(2), bTzOut: () => zoomTime(0.5),
   bDefaults: defaults, bScanAll: () => scan(Videos.files.slice()), bScanOne: () => scan(pickedV.size ? Videos.files.filter(f => pickedV.has(f)) : [Videos.files[vi]]),
-  bScanStop: () => { Core.cancel = true; }, bPause: pause, bLnPause: pause, bLnStop: () => { Learn.cancel = true; },
+  bScanStop: () => { Core.cancel = true; Scan.cancel(); }, bPause: pause, bLnPause: pause, bLnStop: () => { Learn.cancel = true; Scan.cancel(); },
   bLnOut: learnOut, bLnIn: () => $("fLearn").click(), bCollect: collect, bTeach: teachDialog, bYes: () => teachOne(1), bNo: () => teachOne(0),
   tabVideo: () => showTab("Video"), tabLabel: () => showTab("Label"),
   bStop: () => { Core.queue = []; poll(); }};
@@ -1072,7 +1109,7 @@ addEventListener("keyup", e => { if (e.code === "Space") space = false; });
 addEventListener("blur", () => { space = false; });
 // マウスで押したボタンにフォーカスを残さない（次の Enter が保存になるように）
 addEventListener("pointerup", e => { const b = e.target.closest && e.target.closest("button"); if (b) setTimeout(() => b.blur()); });
-addEventListener("beforeunload", e => { if ((cur && cur.edited) || Core.scanJob.running || Learn.job.running) e.preventDefault(); });
+addEventListener("beforeunload", e => { if ((cur && cur.edited) || Core.scanJob.running || Learn.job.running || ftRun) e.preventDefault(); });
 
 (async () => {
   try {
