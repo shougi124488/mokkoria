@@ -6,7 +6,7 @@
 <title>YOLO 枠の確認と修正</title>
 <meta name="description" content="動画から画像を切り出し、YOLOの枠を直して保存するブラウザ用ツール">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="src/style.css?v=6">
+<link rel="stylesheet" href="src/style.css?v=7">
 </head>
 <body>
 <div class="top" role="tablist">
@@ -153,9 +153,16 @@
   <button id="bImport"><span>画像を追加</span><kbd data-k="Label.add"></kbd></button>
   <button id="bReload"><span>保存先を読み直す</span><kbd data-k="Label.reload"></kbd></button>
   <button id="bExport"><span>画像とラベルを書き出す…</span></button>
+  <button id="bInZip"><span>画像とラベルを読み込む（ZIP）</span></button>
 
   <h2>モデル</h2>
   <p class="paths" id="modelInfo"></p>
+  <div class="job" id="ftJob" hidden>
+    <span id="ftTxt"></span><progress id="ftBar" max="1"></progress><button id="bFtStop">中止</button>
+  </div>
+  <button class="blue" id="bUpdate"><span>確認済みの画像でモデルを更新</span></button>
+  <button id="bUnpatch" hidden><span>更新する前に戻す</span></button>
+  <button id="bOnnx"><span>いまのモデルを書き出す（.onnx）</span></button>
   <button id="bModel"><span>別のモデル（.onnx）に替える</span></button>
   <button id="bModel0" hidden><span>最初のモデルに戻す</span></button>
   <h2>画像の上での操作</h2>
@@ -198,15 +205,17 @@
   <div class="grid" id="tGrid"></div>
 </form></dialog>
 <input type="file" id="fImg" accept=".jpg,.jpeg,.png,.bmp" multiple hidden>
+<input type="file" id="fZip" accept=".zip" hidden>
 <input type="file" id="fLearn" accept=".zip" hidden>
 <input type="file" id="fModel" accept=".onnx" hidden>
 
 <script src="assets/mediabunny.js"></script>
-<script src="assets/list.js?v=6"></script>
-<script src="src/worker.js?v=6"></script>
-<script src="src/core.js?v=6"></script>
-<script src="src/video.js?v=6"></script>
-<script src="src/learn.js?v=6"></script>
-<script src="src/ui.js?v=6"></script>
+<script src="assets/list.js?v=7"></script>
+<script src="src/worker.js?v=7"></script>
+<script src="src/core.js?v=7"></script>
+<script src="src/video.js?v=7"></script>
+<script src="src/learn.js?v=7"></script>
+<script src="src/scan.js?v=7"></script>
+<script src="src/ui.js?v=7"></script>
 </body>
 </html>
