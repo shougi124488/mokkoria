@@ -1,11 +1,11 @@
 "use strict";
 /* 動画の読み込みとキルバナーの検知。1コマずつ正確に取り出すため、<video> ではなく WebCodecs（Mediabunny）を使う */
 const SLIDERS = [
-  ["threshold", "一致しきい値", 0.30, 0.99, 0.01, 2, ""],
-  ["diff_threshold", "変化量しきい値", 0.005, 0.30, 0.005, 3, ""],
-  ["lead", "何秒前を保存するか", 0, 2, 0.05, 2, " 秒"],
-  ["cooldown", "連続検知を無視", 0, 5, 0.1, 1, " 秒"]];
-const VCFG_DEFAULT = {threshold: 0.75, diff_threshold: 0.06, lead: 0.5, cooldown: 1.5, region: [0.36, 0.03, 0.28, 0.16], banner: null};
+  ["threshold", "一致しきい値", 0.05, 0.99, 0.01, 2, ""],
+  ["diff_threshold", "変化量しきい値", 0.001, 0.50, 0.001, 3, ""],
+  ["lead", "何秒前を保存するか", 0, 5, 0.05, 2, " 秒"],
+  ["cooldown", "連続検知を無視", 0, 10, 0.1, 1, " 秒"]];
+const VCFG_DEFAULT = {threshold: 0.5, diff_threshold: 0.03, lead: 0.5, cooldown: 1.5, region: [0.36, 0.03, 0.28, 0.16], banner: null};
 const newCanvas = (w, h, read) => { const c = new OffscreenCanvas(w, h); return [c, c.getContext("2d", {willReadFrequently: !!read})]; };
 
 function toGray(px) {
@@ -75,9 +75,50 @@ class Matcher {
   }
 }
 
+/* 輪郭の向きだけを比べる一致度。文字と背景の明るさの差が小さくても（明るい背景でも）下がりにくい */
+class EdgeMatcher {
+  constructor(tpl) { this.src = tpl; this.key = ""; }
+  static grad({d, w, h}, soft) {
+    const x = new Float32Array(w * h), y = new Float32Array(w * h);
+    for (let j = 1; j < h - 1; j++) for (let i = 1; i < w - 1; i++) {
+      const p = j * w + i, a = d[p + 1] - d[p - 1], b = d[p + w] - d[p - w], m = Math.sqrt(a * a + b * b);
+      x[p] = a / (m + soft); y[p] = b / (m + soft);
+    }
+    return {x, y, w, h};
+  }
+  prepare(w, h) {
+    if (this.key === w + "x" + h) return;
+    this.key = w + "x" + h; this.f = Math.max(1, Math.sqrt(w * h / 40000));
+    const s = Math.min(1, w / this.src.w, h / this.src.h) / this.f;
+    const t = shrink(this.src, Math.max(4, Math.floor(this.src.w * s)), Math.max(4, Math.floor(this.src.h * s))), g = EdgeMatcher.grad(t, 0.01), pts = [];
+    // 3×3 ごとに一番強い輪郭を1点ずつ、強い順に最大400点
+    for (let y = 1; y < t.h - 1; y += 3) for (let x = 1; x < t.w - 1; x += 3) {
+      let b = null;
+      for (let j = y; j < Math.min(y + 3, t.h - 1); j++) for (let i = x; i < Math.min(x + 3, t.w - 1); i++) {
+        const p = j * t.w + i, m = Math.hypot(t.d[p + 1] - t.d[p - 1], t.d[p + t.w] - t.d[p - t.w]); if (m > 24 && (!b || m > b[0])) b = [m, i, j, g.x[p], g.y[p]];
+      }
+      if (b) pts.push(b);
+    }
+    this.pts = pts.sort((a, b) => b[0] - a[0]).slice(0, 400); this.w = t.w; this.h = t.h;
+  }
+  score(img) {
+    this.prepare(img.w, img.h);
+    const n = this.pts.length; if (n < 25) return 0;
+    const im = this.f > 1 ? shrink(img, Math.floor(img.w / this.f), Math.floor(img.h / this.f)) : img, g = EdgeMatcher.grad(im, 5);
+    const X = Float32Array.from(this.pts, p => p[3]), Y = Float32Array.from(this.pts, p => p[4]), O = Int32Array.from(this.pts, p => p[2] * im.w + p[1]);
+    let best = 0;
+    for (let y = 0; y <= im.h - this.h; y++) for (let x = 0; x <= im.w - this.w; x++) {
+      const o = y * im.w + x; let s = 0;
+      for (let k = 0; k < n; k++) { const p = o + O[k]; s += X[k] * g.x[p] + Y[k] * g.y[p]; if (k === 63 && s < best * 32) break; }
+      if (s > best * n) best = s / n;
+    }
+    return Math.min(1, best);
+  }
+}
+
 class Detector {
   constructor(cfg, tpl) {
-    this.region = cfg.region; this.m = tpl ? new Matcher(tpl) : null; this.prev = null;
+    this.region = cfg.region; this.m = tpl ? new Matcher(tpl) : null; this.e = tpl ? new EdgeMatcher(tpl) : null; this.prev = null;
     this.threshold = tpl ? cfg.threshold : cfg.diff_threshold;
   }
   static rect(r, w, h) {
@@ -92,7 +133,7 @@ class Detector {
   }
   score(s, cut) {
     const g = this.gray(s);
-    if (this.m) return this.m.score(g, cut);
+    if (this.m) return Math.max(this.m.score(g, cut), this.e.score(g));
     const p = this.prev; this.prev = g;
     if (!p || p.d.length !== g.d.length) return 0;
     let t = 0; for (let i = 0; i < g.d.length; i++) t += Math.abs(g.d[i] - p.d[i]);
@@ -125,7 +166,7 @@ class Movie {
   async get(n) {
     if (n !== this.pos + 1 || !this.it) {
       await this.drop();
-      this.it = this.sink.samples(this.first + Math.max(0, (n - 0.5) / this.fps));
+      this.it = this.sink.samples(this.first + (n + 0.25) / this.fps);
     }
     const r = await this.it.next();
     if (r.done) { this.it = null; this.pos = -1; return null; }
@@ -139,11 +180,12 @@ const Videos = {
   files: [], banners: [], cfg: {...VCFG_DEFAULT}, tpl: new Map(), movie: null, det: null, shown: -1, lock: Promise.resolve(),
 
   async init() {
-    try { this.cfg = {...VCFG_DEFAULT, ...JSON.parse(localStorage.getItem("vcfg") || "{}")}; } catch (e) { /* 既定値のまま */ }
+    try { this.cfg = {...VCFG_DEFAULT, ...JSON.parse(localStorage.getItem("vcfg") || "{}")}; if (this.cfg.threshold === 0.75) this.cfg.threshold = VCFG_DEFAULT.threshold; } catch (e) { /* 既定値のまま */ }
     this.bannerData = await DB.get("kv", "banners") || {};
   },
   banner() {
     const names = Object.keys(this.bannerData), w = this.cfg.banner;
+    if (w === "@learn") return Learn.model ? w : names[0] || "";
     return w === "" ? "" : names.includes(w) ? w : names[0] || "";
   },
   state() {
@@ -157,15 +199,26 @@ const Videos = {
   },
   addVideo(f) {
     const same = this.files.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified);
-    if (!same) this.files.push(f);
-    this.files.sort((a, b) => byName(a.name, b.name));
+    if (!same) this.files.unshift(f);              // 新しく入れたものを上に
     return same;
+  },
+  async remove(list) {
+    this.files = this.files.filter(f => !list.includes(f));
+    const p = this.lock.then(async () => {
+      const m = this.movie; if (m && list.includes(m.file)) { this.movie = null; this.forget(); await m.close(); }
+    });
+    this.lock = p.catch(() => {});
+    await p;
   },
   async addBanner(name, blob) {
     const b = await createImageBitmap(blob).catch(() => { throw new Error("画像を読めません: " + name); }); b.close();
     this.bannerData[name] = blob; this.tpl.delete(name);
     await DB.put("kv", "banners", this.bannerData);
     return this.setCfg({banner: name});
+  },
+  async detector(cfg) {
+    if (this.banner() === "@learn") { await Learn.ensure(cfg.region); return new LearnDetector(cfg); }
+    return new Detector(cfg, await this.template());
   },
   async template() {
     const n = this.banner();
@@ -178,6 +231,7 @@ const Videos = {
     return this.tpl.get(n);
   },
 
+  forget() { if (this.last) this.last.s.close(); this.last = null; },
   /* プレビュー。同時に1つだけ動かす */
   preview(file, n, late) {
     const p = this.lock.then(() => this._preview(file, n, late));
@@ -186,11 +240,11 @@ const Videos = {
   },
   async _preview(file, n, late) {
     if (!this.movie || this.movie.file !== file) {
-      if (this.movie) { const m = this.movie; this.movie = null; await m.close(); }
+      if (this.movie) { const m = this.movie; this.movie = null; this.forget(); await m.close(); }
       this.movie = await Movie.open(file);
     }
     const m = this.movie, fresh = !this.det;
-    if (fresh) this.det = new Detector(this.cfg, await this.template());
+    if (fresh) this.det = await this.detector(this.cfg);
     const det = this.det;
     if (!det.m && (fresh || n !== m.pos + 1)) {     // 変化量の判定は、1つ前のコマから数える
       det.prev = null;
@@ -199,36 +253,57 @@ const Videos = {
     let s = await m.get(n);
     while (s && late > 0 && det.m) { s.close(); s = await m.get(++n); late--; }   // 再生が遅れたらコマを飛ばす
     if (!s) return null;
-    const score = det.score(s), w = s.displayWidth, h = s.displayHeight, k = Math.min(1, 1280 / w);
+    const score = det.score(s), w = s.displayWidth, h = s.displayHeight, k = Math.min(1, 2560 / w);
     const W = Math.round(w * k), H = Math.round(h * k);
     if (!this.view || this.view[0].width !== W || this.view[0].height !== H) this.view = newCanvas(W, H);
-    s.draw(this.view[1], 0, 0, W, H); s.close();
+    s.draw(this.view[1], 0, 0, W, H);
+    this.forget(); this.last = {file, s};
     return {n, img: this.view[0], score, thr: det.threshold, fps: m.fps, total: m.total};
   },
-  async makeBanner(file, n) {
-    const p = this.lock.then(async () => {
-      const m = this.movie, s = m && m.file === file ? await m.get(n) : null;
-      if (!s) throw new Error("このコマを読めません");
-      const [x, y, w, h] = Detector.rect(this.cfg.region, s.displayWidth, s.displayHeight), [c, g] = newCanvas(w, h);
-      s.draw(g, x, y, w, h, 0, 0, w, h); s.close();
-      return c.convertToBlob({type: "image/png"});
-    });
-    this.lock = p.catch(() => {});
-    const blob = await p;
+  /* 1コマを元の大きさのまま JPEG にして保存先へ入れる。名前は「動画名_時刻ms.jpg」 */
+  async shoot(m, sample, store, manual) {
+    const [c, g] = newCanvas(sample.displayWidth, sample.displayHeight), ts = sample.timestamp - m.first;
+    sample.draw(g, 0, 0); sample.close();
+    const blob = await c.convertToBlob({type: "image/jpeg", quality: 1});
+    if (Core.store !== store) throw new Error("保存先が変わったため止めました");
+    const r = await Core.addShot(`${stemOf(m.file.name)}_${String(Math.round(ts * 1000)).padStart(9, "0")}ms.jpg`, blob);
+    const back = manual ? await Core.unhide([r.name], "out") : 0;
+    if (Model.name && await store.label(stemOf(r.name)) === null) Core.enqueue([r.name], false);
+    return {name: r.name, added: r.added || back > 0};
+  },
+  /* いま画面に出ているコマ。撮影とテンプレ作りは、読みなおさずこれを使う */
+  shown(file) {
+    if (!this.last || this.last.file !== file) throw new Error("このコマを読めません");
+    return this.last.s.clone();
+  },
+  async capture(file) {
+    const s = this.shown(file);
+    return this.shoot(this.movie, s, Core.store, true);
+  },
+  async makeBanner(file) {
+    const s = this.shown(file), [x, y, w, h] = Detector.rect(this.cfg.region, s.displayWidth, s.displayHeight), [c, g] = newCanvas(w, h);
+    s.draw(g, x, y, w, h, 0, 0, w, h); s.close();
+    const blob = await c.convertToBlob({type: "image/png"});
     let i = 1; while (this.bannerData[`banner_${i}.png`]) i++;
     return this.addBanner(`banner_${i}.png`, blob);
+  },
+
+  /* いまのコマを、バナーの学習データにする（y: 1=あり, 0=なし） */
+  async teach(file, y) {
+    const s = this.shown(file), t = s.timestamp - this.movie.first;
+    try { return await Learn.add(s, file.name, t, y); } finally { s.close(); }
   },
 
   /* 解析。見つけたコマの lead 秒前を画像にする */
   async scan(list) {
     if (Core.scanJob.running) throw new Error("いま解析中です");
-    const tpl = await this.template(), cfg = {...this.cfg}, store = Core.store;
-    const job = Core.scanJob = {running: true, no: 1, count: list.length, name: list[0].name, pos: 0, total: 0, saved: 0, error: "", cancelled: false};
-    Core.cancel = false;
+    await this.detector(this.cfg); const cfg = {...this.cfg}, store = Core.store;
+    const job = Core.scanJob = {running: true, no: 1, count: list.length, name: list[0].name, pos: 0, total: 0, saved: 0, again: 0, error: "", cancelled: false};
+    Core.cancel = Core.paused = false;
     (async () => {
       for (const [i, f] of list.entries()) {
         Object.assign(job, {no: i + 1, name: f.name, pos: 0, total: 0});
-        try { await this.scanOne(f, new Detector(cfg, tpl), cfg, job, store); }
+        try { await this.scanOne(f, await this.detector(cfg), cfg, job, store); }
         catch (e) { console.warn(e); job.error = e.message || String(e); if (Core.store !== store) break; }
         if (Core.cancel) break;
       }
@@ -246,16 +321,9 @@ const Videos = {
         if (score >= det.threshold && t - last >= cfg.cooldown - 1e-6) {
           last = t;
           const p = await m.sink.getSample(m.first + Math.max(0, t - cfg.lead) + 1e-6);
-          if (p) {
-            const [c, g] = newCanvas(p.displayWidth, p.displayHeight);
-            p.draw(g, 0, 0); const ts = p.timestamp - m.first; p.close();
-            const blob = await c.convertToBlob({type: "image/jpeg", quality: 0.95});
-            if (Core.store !== store) throw new Error("保存先が変わったため止めました");
-            const r = await Core.addImage(`${stemOf(file.name)}_${String(Math.round(ts * 1000)).padStart(9, "0")}ms.jpg`, blob);
-            job.saved++;
-            if (Model.name && await store.label(stemOf(r.name)) === null) Core.enqueue([r.name], false);
-          }
+          if (p) { const r = await this.shoot(m, p, store); if (r.added) job.saved++; else job.again++; }
         }
+        while (Core.paused && !Core.cancel) await new Promise(r => setTimeout(r, 100));
         if (Core.cancel) break;
         if (performance.now() - breath > 12) { await new Promise(r => setTimeout(r)); breath = performance.now(); }  // 画面を固めない
       }

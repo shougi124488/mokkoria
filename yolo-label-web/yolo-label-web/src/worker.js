@@ -3,7 +3,7 @@
    前処理と後処理は ultralytics の predict と同じ手順。 */
 function workerMain() {
   const ort = self.__ort;
-  let model = null, meta = null, ep = "", sessions = new Map();
+  let model = null, meta = null, ep = "", why = "", sessions = new Map();
 
   /* ONNX ファイル（protobuf）の末尾にある metadata_props だけを読む */
   function readMeta(u8) {
@@ -130,12 +130,13 @@ function workerMain() {
         try {
           const a = !cpu && navigator.gpu && await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
           if (a && !a.isFallbackAdapter && !(a.info && a.info.isFallbackAdapter)) ep = "webgpu";
+          else if (!cpu) why = !navigator.gpu ? "このブラウザは WebGPU に対応していません" : "ブラウザが GPU を使わせていません。ブラウザの設定で「グラフィック アクセラレーション」をオンにして開き直してください";
         } catch (e) { /* GPU が使えないときは CPU */ }
       }
       // 16:9 の画像で一度動かし、GPU で失敗するなら CPU に切り替える
       const lb = letterbox(new Uint8ClampedArray(16 * 9 * 4), 16, 9);
-      try { await run(lb); } catch (e) { if (ep === "wasm") throw e; await useCpu(); await run(lb); }
-      return {names: meta.names, imgsz: Math.max(meta.w, meta.h), gpu: ep === "webgpu"};
+      try { await run(lb); } catch (e) { if (ep === "wasm") throw e; why = "GPU での計算に失敗しました（" + String(e && e.message || e).slice(0, 160) + "）"; await useCpu(); await run(lb); }
+      return {names: meta.names, imgsz: Math.max(meta.w, meta.h), gpu: ep === "webgpu", why};
     },
     async infer({blob, conf}) {
       const bmp = await createImageBitmap(blob), w = bmp.width, h = bmp.height;

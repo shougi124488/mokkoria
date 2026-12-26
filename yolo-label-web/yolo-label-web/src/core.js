@@ -157,7 +157,7 @@ const Model = {
   },
   async use(name, bytes, wasm = null, cpu = false) {
     const r = await this.call("load", {wasm, bytes, cpu}, wasm ? [wasm.buffer] : []);
-    Object.assign(this, {name, gpu: r.gpu, names: r.names, map: r.names.map(n => mapClass(n || ""))});
+    Object.assign(this, {name, gpu: r.gpu, why: r.why, names: r.names, map: r.names.map(n => mapClass(n || ""))});
   },
   async infer(blob) {
     const r = await this.call("infer", {blob, conf: this.conf});
@@ -166,14 +166,57 @@ const Model = {
   }
 };
 
+/* 「動画名_時刻ms.jpg」から動画名と時刻を取り出す。違う名前なら null */
+function shotOf(n) { const m = /^(.+)_(\d{9})ms(?:_det)?(?:_\d+)?\.[^.]+$/.exec(n); return m ? {video: m[1], ms: +m[2]} : null; }
+/* 縮小して比べ、同じ場面かどうかを見る */
+async function sameScene(a, b) {
+  const px = await Promise.all([a, b].map(async x => { const m = await createImageBitmap(x, {resizeWidth: 64, resizeHeight: 36, resizeQuality: "high"}), c = new OffscreenCanvas(64, 36).getContext("2d"); c.drawImage(m, 0, 0); m.close(); return c.getImageData(0, 0, 64, 36).data; }));
+  let s = 0; for (let i = 0; i < px[0].length; i++) s += Math.abs(px[0][i] - px[1][i]);
+  return s / (64 * 36 * 3) < 4;
+}
+
 /* ---- 画像・ラベル・一括推論 ---- */
 const Core = {
   store: null, queue: [], current: null, skip: false, finished: 0, errors: 0, done: [], pumping: false,
-  frames: new Map(), scanJob: {running: false}, cancel: false,
+  frames: new Map(), scanJob: {running: false}, cancel: false, paused: false,
 
-  async list() {
+  /* 一覧に出さない画像。"done"=保存して済んだもの / "out"=削除ボタンで外したもの。ファイルは残っている */
+  hidden: {}, hiddenCount: {done: 0, out: 0},
+  hiddenKey() { return "hidden:" + (this.store.folder ? "dir:" + this.store.name : "browser"); },
+  async hide(names, kind) {
+    for (const n of names) this.hidden[n] = kind;
+    if (kind === "out") { const s = new Set(names); this.queue = this.queue.filter(q => !s.has(q[0])); }
+    await DB.put("kv", this.hiddenKey(), this.hidden);
+  },
+  async unhide(names, kind) {
+    const n = names.filter(x => x in this.hidden && (!kind || this.hidden[x] === kind));
+    for (const x of n) delete this.hidden[x];
+    if (n.length) await DB.put("kv", this.hiddenKey(), this.hidden);
+    return n.length;
+  },
+  /* 動画ごとにまとめ、その中は時刻順。動画から作ったものではない画像は最後 */
+  async listAll() {
     const [im, lb] = await Promise.all([this.store.images(), this.store.labels()]), have = new Set(lb);
-    return im.sort(byName).map(n => [n, have.has(stemOf(n))]);
+    return im.map(n => [n, have.has(stemOf(n)), shotOf(n)]).sort((a, b) => !a[2] - !b[2] || (a[2] ? byName(a[2].video, b[2].video) || a[2].ms - b[2].ms : 0) || byName(a[0], b[0]));
+  },
+  /* view: "todo"=まだ確認していない / "done"=確認済み */
+  async list(view) {
+    const c = {todo: 0, done: 0, out: 0}, out = [];
+    for (const f of await this.listAll()) { const k = this.hidden[f[0]] || "todo"; c[k]++; if (k === view) out.push(f); }
+    this.hiddenCount = c;
+    return out;
+  },
+  /* 書き出す画像。削除ボタンで外したものは含めない。
+     boxed: enemy / head / ally の枠があるものだけ、done: 確認済みだけ */
+  async exportable({boxed, done} = {}) {
+    const out = [];
+    for (const [n, lab] of await this.listAll()) {
+      const k = this.hidden[n];
+      if (!lab || k === "out" || (done && k !== "done")) continue;
+      if (boxed && !/^\s*[012]\s/m.test(await this.store.label(stemOf(n)) || "")) continue;
+      out.push(n);
+    }
+    return out;
   },
   /* 直近3枚だけ展開したまま持っておく */
   async frame(name) {
@@ -223,12 +266,23 @@ const Core = {
       }
     }
   },
+  /* 動画から撮った画像。前に同じ場面を低い画質で保存していたら、ラベルはそのままで画像だけ良いものに替える */
+  async addShot(name, blob) {
+    name = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+    const old = await this.store.image(name);
+    if (old && await sameScene(old, blob)) {
+      if (blob.size > old.size * 1.02) { await this.store.putImage(name, blob); this.frames.delete(name); }
+      return {name, added: false};
+    }
+    return this.addImage(name, blob);
+  },
   async remove(name) {
     this.queue = this.queue.filter(q => q[0] !== name);
     this.frames.delete(name);
-    await this.store.remove(name);
+    await this.store.remove(name); await this.unhide([name]);
   },
-  setStore(s) { this.store = s; this.queue = []; if (this.current) this.skip = true; this.frames.clear(); },
+  cancelQueue() { this.queue = []; if (this.current) this.skip = true; this.frames.clear(); },
+  async setStore(s) { this.cancelQueue(); this.store = s; this.hidden = await DB.get("kv", this.hiddenKey()) || {}; },
 
   enqueue(names, overwrite) {
     if (!this.pumping) { this.finished = 0; this.errors = 0; }
@@ -271,8 +325,8 @@ const Core = {
   },
 
   /* ---- 学習用データの書き出し（ZIP） ---- */
-  async exportZip(progress) {
-    const files = (await this.list()).filter(f => f[1]).map(f => f[0]);
+  async exportZip(files, progress) {
+    files = files.slice();
     if (!files.length) throw new Error("ラベルを保存した画像がありません");
     let s = 1;                                      // 毎回同じ分け方になるように固定の乱数を使う
     const rnd = () => { s = (s * 48271) % 2147483647; return s / 2147483647; };
@@ -287,6 +341,15 @@ const Core = {
       progress(i + 1, files.length);
     }
     return {blob: zip.finish(), train: files.length - nv, val: nv};
+  },
+  /* 選んだフォルダの images と labels にコピーする */
+  async exportDir(dir, files, progress) {
+    const to = await DirStore.open(dir);
+    if (this.store.folder && await to.img.isSameEntry(this.store.img)) throw new Error("いまの保存先と同じフォルダです。別のフォルダを選んでください");
+    for (const [i, n] of files.entries()) {
+      await to.putImage(n, await this.store.image(n)); await to.putLabel(stemOf(n), await this.store.label(stemOf(n)));
+      progress(i + 1, files.length);
+    }
   }
 };
 
@@ -332,6 +395,23 @@ function yellowAll(m, w, h) {
       }
     }
     if (n >= HL_RULE.min) out.push([l, t, r + 1, b + 1]);
+  }
+  return out;
+}
+
+/* ZIP を読む。書き出したものを一度展開して圧縮しなおした ZIP でも読めるようにしてある */
+async function readZip(blob) {
+  const u8 = new Uint8Array(await blob.arrayBuffer()), v = new DataView(u8.buffer), out = new Map(), bad = () => new Error("ZIP ファイルとして読めません");
+  let e = u8.length - 22; while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw bad();
+  let p = v.getUint32(e + 16, true);
+  for (let i = v.getUint16(e + 10, true); i > 0; i--) {
+    if (p + 46 > u8.length || v.getUint32(p, true) !== 0x02014b50) throw bad();
+    const how = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true), at = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl)), from = at + 30 + v.getUint16(at + 26, true) + v.getUint16(at + 28, true), raw = u8.subarray(from, from + size);
+    if (how === 0) out.set(name, new Blob([raw]));
+    else if (how === 8) out.set(name, await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob());
+    p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
   }
   return out;
 }
